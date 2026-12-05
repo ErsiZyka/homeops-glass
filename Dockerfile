@@ -16,7 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/app/data
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash curl docker.io && \
+    bash curl openssh-client docker.io && \
     rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements.txt ./requirements.txt
@@ -25,7 +25,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/app ./app
 COPY --from=frontend-builder /frontend/dist ./static
 
-RUN mkdir -p /app/data /srv/projects
+RUN mkdir -p /app/data /app/ssh /srv/projects
 
 EXPOSE 8000
 

@@ -1,81 +1,74 @@
-# MI9 Control — Dashboard Server Unificata (Apple Liquid Glass)
+# MI9 Control — Piattaforma Unificata per Mini PC MI9 (Ubuntu Server)
 
-Pannello di controllo personale progettato per il tuo Mini PC **MI9** (**AMD Ryzen 5 7640HS**, **6C/12T Zen 4**, **16 GB RAM**, **256 GB SSD**, **AMD Radeon 760M RDNA 3**, **Ubuntu Server 24/7**).
-
-Combina in un'unica interfaccia stile **Apple Liquid Glass**:
-- **Telemetria Hardware Live**: CPU (12 thread + matrice 6C×2T), RAM 16 GB, SSD 256 GB con soglia alert, iGPU Radeon 760M (`/sys/class/drm`), traffico di rete.
-- **Coolify & Progetti**: gestione diretta di applicazioni/servizi Coolify via REST API v1 (`Deploy`, `Start`, `Stop`, `Restart`) + registro progetti deployati dagli Agenti AI.
-- **Docker**: lista container, stato, RAM, Start/Stop/Restart e **Log Drawer** in tempo reale.
-- **Bot Telegram, Script Python & Automazioni**: avvio/stop/esecuzione manuale e log.
-- **Terminale Web Integrato (`xterm.js`)**: shell PTY reale su Ubuntu Server (o preview interattiva su Windows) accessibile dal browser.
-- **AI Locale (Ollama)**: budget memoria unificata 16 GB (OS + Container + LLM), scaricamento modelli dalla RAM e playground prompt.
-- **Database, Backup & Quick Links**: stato PostgreSQL/Redis/SQLite, job di backup, ripartizione SSD 256 GB e scorciatoie.
-- **Hardware MI9 & Checklist**: specifiche complete + checklist interattiva per le voci *Ancora da verificare* con script automatico `scripts/check_mi9_hardware.sh`.
+Pannello di amministrazione centralizzato in stile **Apple Liquid Glass** progettato per il Mini PC **MI9** (**AMD Ryzen 5 7640HS** 6C/12T, **AMD Radeon 760M**, **16 GB RAM**, **256 GB SSD**, **Ubuntu Server 24/7**).
 
 ---
 
-## 1. Avvio Rapido in Locale (Windows / Sviluppo)
+## Funzionalità Principali
+- **Telemetria Hardware Live**: CPU (12 thread + matrice 6C×2T), RAM 16 GB, SSD 256 GB, iGPU Radeon 760M (`/sys/class/drm`), rete e uptime in tempo reale via WebSocket.
+- **Terminale SSH Multi-Tab (`xterm.js` + `asyncssh`)**: sessioni interattive multiple verso l'host Ubuntu e profili SSH cifrati a riposo.
+- **File Manager Confinato**: navigazione, upload, download, editor inline, creazione cartelle ed eliminazione confermata entro root autorizzate.
+- **Processi & Servizi Systemd**: ispezione processi, invio `SIGTERM` protetto, controllo unità `systemd` e log `journalctl`.
+- **Integrazione Coolify Completa**: gestione applicazioni, servizi e **database**, deploy forzati, variabili d'ambiente e log.
+- **Docker, Bot Telegram & Script Python**: esecuzione persistente in background (`Popen` + log dedicati + limiti memoria + `auto_restart` + cron `APScheduler`).
+- **AI Locale (Ollama)**: budget memoria unificata 16 GB, unload modelli dalla RAM e playground prompt.
+- **Database, Backup, Snapshot & Alert**: backup/ripristino PostgreSQL/SQLite/Progetti, snapshot piattaforma, motore alert risorse/crash + notifiche Telegram opzionali.
+- **Piattaforma Agenti AI (MCP + CLI + REST)**: token revocabili con scope granulari, audit log, server MCP dedicato (`mcp_server/mi9_mcp_server.py`), CLI `cli/mi9ctl.py` e guida `AGENTS.md`.
 
-Su Windows la dashboard attiva automaticamente la modalità **Preview/Demo** (`DEMO_MODE=auto`) così puoi testare tutte le schermate, il terminale, Coolify e i bot senza bisogno di Docker locale.
+---
 
-### Backend (terminale 1)
+## 1. Installazione Automatizzata su Ubuntu Server (Consigliata)
+
+Esegui sul tuo Mini PC MI9 Ubuntu:
+```bash
+git clone <url-del-repo> /srv/projects/dashboard-server
+cd /srv/projects/dashboard-server
+bash scripts/install_ubuntu.sh
+```
+Lo script:
+1. Verifica `docker`, `docker compose`, `python3`, `curl`, `openssl`, `ss`.
+2. Rileva eventuali container **Coolify** e **Docker** esistenti senza toccarli.
+3. Sceglie una porta libera (default `8088`, evitando conflitti con Coolify su `8000`).
+4. Genera password casuale (`scrypt`), `SECRET_KEY`, `AGENT_API_KEY` e una chiave SSH Ed25519 dedicata.
+5. Avvia il container `mi9-dashboard` con persistenza in `./data` e `/srv/projects`.
+
+### Aggiornamento e Rollback Piattaforma
+```bash
+bash scripts/update_mi9.sh
+```
+Crea uno snapshot SQLite pre-update, ricostruisce l'immagine ed esegue rollback automatico se `/api/health` fallisce.
+
+---
+
+## 2. Sviluppo / Anteprima Locale su Windows
+
+Su Windows `DEMO_MODE=auto` attiva la modalità Preview senza bisogno di Docker locale:
 ```powershell
 copy .env.example .env
 cd backend
-.\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
+.\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8088
 ```
-
-### Frontend (terminale 2, opzionale in dev con Hot Reload)
+In un secondo terminale (opzionale per sviluppo frontend):
 ```powershell
 cd frontend
 npm run dev
 ```
-Apri `http://localhost:5173` (oppure `http://127.0.0.1:8000` dopo `npm run build`).
-Credenziali iniziali in `.env`: `admin` / `changeme-mi9`.
+Credenziali predefinite di sviluppo in `.env.example`: `admin` / `changeme-mi9` (in produzione `DEMO_MODE=false` queste credenziali vengono bloccate all'avvio).
 
 ---
 
-## 2. Deploy su Ubuntu Server (Docker Compose o Coolify)
+## 3. Configurare i Coding Agent (Codex, OpenCode, PI Code Agent, DeepSeek)
 
-1. Copia `.env.example` in `.env` e **cambia subito** `ADMIN_PASSWORD`, `SECRET_KEY` e `AGENT_API_KEY`:
-   ```bash
-   cp .env.example .env
-   nano .env
-   ```
-2. Crea la cartella standard progetti sul Mini PC:
-   ```bash
-   sudo mkdir -p /srv/projects && sudo chown -R $USER:$USER /srv/projects
-   ```
-3. Avvia il container unificato (FastAPI + React build):
-   ```bash
-   docker compose up -d --build
-   ```
-4. **Su Coolify**: puoi importare questo repository come risorsa Docker Compose / Dockerfile, impostare le variabili d'ambiente dal `.env.example`, montare `/var/run/docker.sock`, `/sys:/sys:ro`, `/srv/projects:/srv/projects` e la cartella persistente `/app/data`.
-
-### Collegare Coolify dentro la Dashboard
-In Coolify vai su **Keys & Tokens -> API tokens**, crea un token e inseriscilo in `.env`:
-```env
-COOLIFY_URL=http://host.docker.internal:8000
-COOLIFY_API_TOKEN=il-tuo-token-coolify
-```
+1. Accedi alla sezione **Sicurezza & Agenti** nella dashboard.
+2. Crea un **Token Agente revocabile** selezionando gli scope necessari (`server:read`, `files:write`, `env:write`, `projects:deploy`, `projects:rollback`, `logs:read`).
+3. Copia una delle configurazioni pronte in [mcp_configs/](file:///c:/Users/ersi/Desktop/dashboard%20server/mcp_configs/generic_mcp.json) (`codex.toml`, `opencode.json`, `pi_code_agent_deepseek.json`).
+4. Fornisci all'agente il file [AGENTS.md](file:///c:/Users/ersi/Desktop/dashboard%20server/AGENTS.md) e chiedi:
+   > *"Trasferisci questo progetto sul mio server MI9, configuralo e avvialo."*
 
 ---
 
-## 3. Come far deployare nuovi progetti al tuo Agente AI
-
-Leggi [AGENT_DEPLOY_GUIDE.md](file:///c:/Users/ersi/Desktop/dashboard%20server/AGENT_DEPLOY_GUIDE.md) oppure apri il pulsante **Kit Auto-Deploy Agente AI** dentro la sezione **Coolify & Progetti** della dashboard.
-
-In sintesi:
-1. Ogni progetto viene salvato in `/srv/projects/<slug>` con un file `mi9.project.json` (vedi [mi9.project.example.json](file:///c:/Users/ersi/Desktop/dashboard%20server/mi9.project.example.json)).
-2. Lo script [scripts/mi9-deploy.sh](file:///c:/Users/ersi/Desktop/dashboard%20server/scripts/mi9-deploy.sh) avvia il progetto e chiama `POST /api/agent/register` con header `X-MI9-Key`.
-3. Il progetto appare immediatamente in **Coolify & Progetti**, nei **Quick Links** (se ha un URL) e in **Bot & Script** (se è un bot o script Python).
-
----
-
-## 4. Audit Hardware MI9 su Ubuntu Server
-
-Per verificare automaticamente tipologia/frequenza RAM, porte Ethernet, Wi-Fi e slot M.2 liberi:
-```bash
-sudo bash scripts/check_mi9_hardware.sh
-```
-Poi riporta i valori nella sezione **Hardware MI9** della dashboard.
+## 4. Documentazione & Script Utili
+- Architettura tecnica: [docs/ARCHITECTURE.md](file:///c:/Users/ersi/Desktop/dashboard%20server/docs/ARCHITECTURE.md)
+- Guida operativa Agenti AI: [AGENTS.md](file:///c:/Users/ersi/Desktop/dashboard%20server/AGENTS.md)
+- Server MCP: [mcp_server/README.md](file:///c:/Users/ersi/Desktop/dashboard%20server/mcp_server/README.md)
+- Audit Hardware MI9 su Ubuntu: `sudo bash scripts/check_mi9_hardware.sh`

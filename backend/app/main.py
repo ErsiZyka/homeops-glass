@@ -17,7 +17,9 @@ from app.routers import (
     auth,
     coolify,
     docker,
+    files,
     ops,
+    processes,
     projects,
     system,
     terminal,
@@ -84,6 +86,8 @@ app.include_router(workloads.router)
 app.include_router(ai.router)
 app.include_router(ops.router)
 app.include_router(terminal.router)
+app.include_router(files.router)
+app.include_router(processes.router)
 
 
 def _resolve_static_dir() -> Path | None:

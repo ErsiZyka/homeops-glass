@@ -1,8 +1,9 @@
-"""Coolify REST API v1 integration (explicit errors on live failure, demo only when unconfigured/demo)."""
+"""Complete Coolify REST API v1 integration (apps, services, databases, logs, deployments, envs)."""
 
 from __future__ import annotations
 
 import threading
+import uuid as uuid_mod
 from typing import Any
 
 import httpx
@@ -22,6 +23,11 @@ _MOCK_COOLIFY_RESOURCES: list[dict[str, Any]] = [
         "status": "running:healthy",
         "build_pack": "dockerfile",
         "last_deploy_at": "2026-12-05T18:10:00Z",
+        "envs": [{"key": "PORT", "value": "3000"}, {"key": "NODE_ENV", "value": "production"}],
+        "logs": [
+            "[INFO] Starting Coolify build for portfolio-web",
+            "[OK] Container healthy on :3000",
+        ],
     },
     {
         "uuid": "app-api-gateway",
@@ -33,28 +39,34 @@ _MOCK_COOLIFY_RESOURCES: list[dict[str, Any]] = [
         "status": "running:healthy",
         "build_pack": "nixpacks",
         "last_deploy_at": "2026-12-05T14:42:00Z",
+        "envs": [{"key": "WORKERS", "value": "2"}],
+        "logs": ["[INFO] Uvicorn listening on :8080", "[OK] Healthcheck 200 OK"],
     },
     {
-        "uuid": "svc-postgres-main",
+        "uuid": "db-postgres-main",
         "name": "postgres-main",
-        "kind": "service",
+        "kind": "database",
         "fqdn": "",
         "git_repository": "postgres:16-alpine",
         "git_branch": "16-alpine",
         "status": "running:healthy",
-        "build_pack": "docker-image",
+        "build_pack": "postgresql",
         "last_deploy_at": "2026-12-01T09:00:00Z",
+        "envs": [],
+        "logs": ["LOG database system is ready to accept connections"],
     },
     {
-        "uuid": "svc-redis-cache",
+        "uuid": "db-redis-cache",
         "name": "redis-cache",
-        "kind": "service",
+        "kind": "database",
         "fqdn": "",
         "git_repository": "redis:7-alpine",
         "git_branch": "7-alpine",
         "status": "running:healthy",
-        "build_pack": "docker-image",
+        "build_pack": "redis",
         "last_deploy_at": "2026-12-01T09:00:00Z",
+        "envs": [],
+        "logs": ["* Ready to accept connections tcp"],
     },
     {
         "uuid": "svc-n8n-flow",
@@ -66,35 +78,43 @@ _MOCK_COOLIFY_RESOURCES: list[dict[str, Any]] = [
         "status": "exited:unhealthy",
         "build_pack": "docker-compose",
         "last_deploy_at": "2026-11-29T22:15:00Z",
+        "envs": [],
+        "logs": ["[WARN] Service stopped manually"],
     },
 ]
 
 
-def _normalize_app(raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize(raw: dict[str, Any], kind: str) -> dict[str, Any]:
     return {
         "uuid": raw.get("uuid", ""),
         "name": raw.get("name", "unnamed"),
-        "kind": "application",
+        "kind": kind,
         "fqdn": raw.get("fqdn") or "",
-        "git_repository": raw.get("git_repository") or "",
-        "git_branch": raw.get("git_branch") or "main",
+        "git_repository": raw.get("git_repository") or raw.get("image") or kind,
+        "git_branch": raw.get("git_branch") or ("managed" if kind != "application" else "main"),
         "status": raw.get("status") or "unknown",
-        "build_pack": raw.get("build_pack") or "dockerfile",
+        "build_pack": raw.get("build_pack") or raw.get("type") or kind,
         "last_deploy_at": raw.get("updated_at") or raw.get("created_at") or "",
     }
 
 
-def _normalize_service(raw: dict[str, Any]) -> dict[str, Any]:
+def _segment_for(kind: str) -> str:
+    if kind == "service":
+        return "services"
+    if kind == "database":
+        return "databases"
+    return "applications"
+
+
+def _is_live_coolify() -> bool:
+    s = get_settings()
+    return s.demo_mode != "true" and bool(s.coolify_api_token.strip())
+
+
+def _headers() -> dict[str, str]:
     return {
-        "uuid": raw.get("uuid", ""),
-        "name": raw.get("name", "unnamed"),
-        "kind": "service",
-        "fqdn": raw.get("fqdn") or "",
-        "git_repository": "docker-compose" if raw.get("docker_compose_raw") else "service",
-        "git_branch": "managed",
-        "status": raw.get("status") or "unknown",
-        "build_pack": "docker-compose",
-        "last_deploy_at": raw.get("updated_at") or raw.get("created_at") or "",
+        "Authorization": f"Bearer {get_settings().coolify_api_token.strip()}",
+        "Accept": "application/json",
     }
 
 
@@ -103,33 +123,30 @@ async def get_coolify_overview() -> dict[str, Any]:
     base_url = settings.coolify_url.rstrip("/")
     token = settings.coolify_api_token.strip()
 
-    if settings.demo_mode != "true" and token:
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if _is_live_coolify():
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                apps_resp = await client.get(f"{base_url}/api/v1/applications", headers=headers)
-                svcs_resp = await client.get(f"{base_url}/api/v1/services", headers=headers)
-                if apps_resp.status_code != 200:
+                apps_r = await client.get(f"{base_url}/api/v1/applications", headers=_headers())
+                svcs_r = await client.get(f"{base_url}/api/v1/services", headers=_headers())
+                dbs_r = await client.get(f"{base_url}/api/v1/databases", headers=_headers())
+                if apps_r.status_code != 200:
                     return {
                         "mode": "live",
                         "connected": False,
                         "endpoint": base_url,
                         "token_configured": True,
-                        "error": f"Coolify API HTTP {apps_resp.status_code}",
+                        "error": f"Coolify API HTTP {apps_r.status_code}",
                         "resources": [],
                     }
-                apps = [_normalize_app(a) for a in (apps_resp.json() or [])]
-                svcs = (
-                    [_normalize_service(s) for s in (svcs_resp.json() or [])]
-                    if svcs_resp.status_code == 200
-                    else []
-                )
+                apps = [_normalize(a, "application") for a in (apps_r.json() or [])]
+                svcs = [_normalize(s, "service") for s in (svcs_r.json() or [])] if svcs_r.status_code == 200 else []
+                dbs = [_normalize(d, "database") for d in (dbs_r.json() or [])] if dbs_r.status_code == 200 else []
                 return {
                     "mode": "live",
                     "connected": True,
                     "endpoint": base_url,
                     "token_configured": True,
-                    "resources": apps + svcs,
+                    "resources": apps + svcs + dbs,
                 }
         except httpx.HTTPError as exc:
             return {
@@ -152,7 +169,7 @@ async def get_coolify_overview() -> dict[str, Any]:
         }
 
     with _mock_lock:
-        items = [dict(r) for r in _MOCK_COOLIFY_RESOURCES]
+        items = [{k: v for k, v in r.items() if k not in {"envs", "logs"}} for r in _MOCK_COOLIFY_RESOURCES]
     return {
         "mode": "demo",
         "connected": False,
@@ -168,27 +185,24 @@ async def resource_action(uuid: str, action: str, kind: str = "application") -> 
 
     settings = get_settings()
     base_url = settings.coolify_url.rstrip("/")
-    token = settings.coolify_api_token.strip()
 
-    if settings.demo_mode != "true" and token:
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-        segment = "services" if kind == "service" else "applications"
+    if _is_live_coolify():
+        seg = _segment_for(kind)
         try:
-            async with httpx.AsyncClient(timeout=12.0) as client:
+            async with httpx.AsyncClient(timeout=15.0) as client:
                 if action == "deploy":
                     resp = await client.get(
                         f"{base_url}/api/v1/deploy",
                         params={"uuid": uuid, "force": "true"},
-                        headers=headers,
+                        headers=_headers(),
                     )
                 else:
                     resp = await client.post(
-                        f"{base_url}/api/v1/{segment}/{uuid}/{action}",
-                        headers=headers,
+                        f"{base_url}/api/v1/{seg}/{uuid}/{action}",
+                        headers=_headers(),
                     )
         except httpx.HTTPError as exc:
             raise RuntimeError(f"Errore di rete verso Coolify: {exc}") from exc
-
         if resp.status_code in {200, 201, 202}:
             return {"ok": True, "mode": "live", "uuid": uuid, "action": action}
         raise RuntimeError(f"Coolify API HTTP {resp.status_code}: {resp.text[:200]}")
@@ -202,10 +216,164 @@ async def resource_action(uuid: str, action: str, kind: str = "application") -> 
                 now = utc_now_iso()
                 if action == "stop":
                     res["status"] = "exited:stopped"
+                    res["logs"].append(f"[{now}] Risorsa fermata da MI9 Control")
                 elif action in {"start", "restart"}:
                     res["status"] = "running:healthy"
+                    res["logs"].append(f"[{now}] Risorsa {action} completata")
                 elif action == "deploy":
                     res["status"] = "running:healthy"
                     res["last_deploy_at"] = now
-                return {"ok": True, "mode": "demo", "resource": dict(res)}
+                    res["logs"].append(f"[{now}] Deploy forzato completato (healthy)")
+                return {
+                    "ok": True,
+                    "mode": "demo",
+                    "resource": {k: v for k, v in res.items() if k not in {"envs", "logs"}},
+                }
     raise KeyError(f"Risorsa Coolify non trovata: {uuid}")
+
+
+async def get_resource_logs(uuid: str, kind: str = "application", lines: int = 120) -> dict[str, Any]:
+    settings = get_settings()
+    base_url = settings.coolify_url.rstrip("/")
+
+    if _is_live_coolify():
+        seg = _segment_for(kind)
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(
+                    f"{base_url}/api/v1/{seg}/{uuid}/logs",
+                    params={"lines": lines},
+                    headers=_headers(),
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Errore lettura log Coolify: {exc}") from exc
+        if resp.status_code != 200:
+            raise RuntimeError(f"Coolify logs HTTP {resp.status_code}")
+        raw = resp.json()
+        if isinstance(raw, dict):
+            text = raw.get("logs", "")
+            log_lines = [l for l in str(text).splitlines() if l.strip()]
+        elif isinstance(raw, list):
+            log_lines = [str(l) for l in raw]
+        else:
+            log_lines = [str(raw)]
+        return {"uuid": uuid, "mode": "live", "lines": log_lines[-lines:]}
+
+    if settings.demo_mode == "false":
+        raise RuntimeError("COOLIFY_API_TOKEN non configurato")
+
+    with _mock_lock:
+        for res in _MOCK_COOLIFY_RESOURCES:
+            if res["uuid"] == uuid:
+                return {"uuid": uuid, "name": res["name"], "mode": "demo", "lines": res["logs"][-lines:]}
+    raise KeyError(f"Risorsa Coolify non trovata: {uuid}")
+
+
+async def list_deployments() -> list[dict[str, Any]]:
+    settings = get_settings()
+    base_url = settings.coolify_url.rstrip("/")
+    if _is_live_coolify():
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(f"{base_url}/api/v1/deployments", headers=_headers())
+                if resp.status_code == 200 and isinstance(resp.json(), list):
+                    return resp.json()[:20]
+        except httpx.HTTPError:
+            return []
+        return []
+    if settings.demo_mode == "false":
+        return []
+    with _mock_lock:
+        return [
+            {
+                "deployment_uuid": f"dep-{r['uuid']}",
+                "application_name": r["name"],
+                "status": "finished" if "running" in r["status"] else "failed",
+                "created_at": r["last_deploy_at"],
+            }
+            for r in _MOCK_COOLIFY_RESOURCES
+            if r["kind"] == "application"
+        ]
+
+
+async def get_resource_envs(uuid: str) -> list[dict[str, str]]:
+    settings = get_settings()
+    base_url = settings.coolify_url.rstrip("/")
+    if _is_live_coolify():
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(f"{base_url}/api/v1/applications/{uuid}/envs", headers=_headers())
+            if resp.status_code != 200:
+                raise RuntimeError(f"Coolify envs HTTP {resp.status_code}")
+            return [
+                {"key": str(e.get("key", "")), "value": str(e.get("value", ""))}
+                for e in (resp.json() or [])
+            ]
+    if settings.demo_mode == "false":
+        raise RuntimeError("COOLIFY_API_TOKEN non configurato")
+    with _mock_lock:
+        for r in _MOCK_COOLIFY_RESOURCES:
+            if r["uuid"] == uuid:
+                return list(r.get("envs", []))
+    raise KeyError(f"Risorsa Coolify non trovata: {uuid}")
+
+
+async def set_resource_env(uuid: str, key: str, value: str) -> dict[str, Any]:
+    settings = get_settings()
+    base_url = settings.coolify_url.rstrip("/")
+    if _is_live_coolify():
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.post(
+                f"{base_url}/api/v1/applications/{uuid}/envs",
+                headers=_headers(),
+                json={"key": key, "value": value, "is_preview": False},
+            )
+            if resp.status_code not in {200, 201}:
+                raise RuntimeError(f"Coolify env update HTTP {resp.status_code}: {resp.text[:200]}")
+            return {"ok": True, "mode": "live"}
+    if settings.demo_mode == "false":
+        raise RuntimeError("COOLIFY_API_TOKEN non configurato")
+    with _mock_lock:
+        for r in _MOCK_COOLIFY_RESOURCES:
+            if r["uuid"] == uuid:
+                envs = r.setdefault("envs", [])
+                for item in envs:
+                    if item["key"] == key:
+                        item["value"] = value
+                        return {"ok": True, "mode": "demo"}
+                envs.append({"key": key, "value": value})
+                return {"ok": True, "mode": "demo"}
+    raise KeyError(f"Risorsa Coolify non trovata: {uuid}")
+
+
+async def create_application(payload: dict[str, Any]) -> dict[str, Any]:
+    settings = get_settings()
+    base_url = settings.coolify_url.rstrip("/")
+    if _is_live_coolify():
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{base_url}/api/v1/applications/public",
+                headers=_headers(),
+                json=payload,
+            )
+            if resp.status_code not in {200, 201}:
+                raise RuntimeError(f"Coolify create app HTTP {resp.status_code}: {resp.text[:200]}")
+            return resp.json()
+    if settings.demo_mode == "false":
+        raise RuntimeError("COOLIFY_API_TOKEN non configurato")
+    new_uuid = f"app-{uuid_mod.uuid4().hex[:8]}"
+    record = {
+        "uuid": new_uuid,
+        "name": payload.get("name", "new-app"),
+        "kind": "application",
+        "fqdn": payload.get("domains") or "",
+        "git_repository": payload.get("git_repository") or "",
+        "git_branch": payload.get("git_branch") or "main",
+        "status": "running:healthy",
+        "build_pack": payload.get("build_pack") or "dockerfile",
+        "last_deploy_at": utc_now_iso(),
+        "envs": [],
+        "logs": [f"[{utc_now_iso()}] Applicazione creata in Coolify"],
+    }
+    with _mock_lock:
+        _MOCK_COOLIFY_RESOURCES.append(record)
+    return {"uuid": new_uuid, "name": record["name"]}

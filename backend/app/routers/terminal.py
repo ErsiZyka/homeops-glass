@@ -1,12 +1,69 @@
-"""Authenticated WebSocket terminal endpoint."""
+"""Authenticated WebSocket terminal & SSH profile management routes."""
 
-from fastapi import APIRouter, WebSocket, status
+from typing import Any, Literal
 
-from app.auth import verify_ws_auth
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, status
+from pydantic import BaseModel, Field
+
+from app.auth import get_current_user, verify_ws_auth
 from app.config import get_settings
-from app.services import terminal_service
+from app.db import db
+from app.services import ssh_service, terminal_service
 
 router = APIRouter(tags=["terminal"])
+
+
+class CreateSshProfileRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=60)
+    host: str = Field(min_length=1, max_length=120)
+    port: int = Field(default=22, ge=1, le=65535)
+    username: str = Field(min_length=1, max_length=60)
+    auth_type: Literal["key_path", "private_key", "password"] = "key_path"
+    secret: str = ""
+    passphrase: str = ""
+    known_hosts_policy: Literal["strict", "tofu"] = "tofu"
+
+
+@router.get("/api/ssh/profiles")
+def list_profiles(_: str = Depends(get_current_user)) -> dict[str, Any]:
+    return {"profiles": ssh_service.list_ssh_profiles()}
+
+
+@router.post("/api/ssh/profiles")
+def add_profile(
+    payload: CreateSshProfileRequest,
+    request: Request,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    profile = ssh_service.create_ssh_profile(payload.model_dump())
+    db.record_audit(
+        user,
+        "admin",
+        "ssh_profile_create",
+        profile["name"],
+        "ok",
+        request.client.host if request.client else "",
+    )
+    return {"profile": profile}
+
+
+@router.delete("/api/ssh/profiles/{profile_id}")
+def remove_profile(
+    profile_id: str,
+    request: Request,
+    user: str = Depends(get_current_user),
+) -> dict[str, bool]:
+    if not ssh_service.delete_ssh_profile(profile_id):
+        raise HTTPException(status_code=404, detail="Profilo SSH non trovato o definito in .env")
+    db.record_audit(
+        user,
+        "admin",
+        "ssh_profile_delete",
+        profile_id,
+        "ok",
+        request.client.host if request.client else "",
+    )
+    return {"deleted": True}
 
 
 @router.websocket("/ws/terminal")
@@ -16,4 +73,5 @@ async def terminal_ws(websocket: WebSocket) -> None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
     await websocket.accept()
-    await terminal_service.handle_terminal_ws(websocket)
+    profile_id = websocket.query_params.get("profile_id") or None
+    await terminal_service.handle_terminal_ws(websocket, user, profile_id)

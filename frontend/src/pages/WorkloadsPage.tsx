@@ -19,21 +19,23 @@ export function WorkloadsPage({
     runtime: "docker" | "systemd" | "script";
     target: string;
     schedule: string;
+    schedule_cron: string;
+    auto_restart: boolean;
+    resource_limits: { mem_mb?: number };
     description: string;
   }) => Promise<void>;
   onDelete: (id: string) => void;
 }) {
-  const [filter, setFilter] = useState<"all" | "telegram_bot" | "python_script" | "automation">(
-    "all"
-  );
+  const [filter, setFilter] = useState<"all" | "telegram_bot" | "python_script" | "automation">("all");
   const [modalOpen, setModalOpen] = useState(false);
   const [name, setName] = useState("");
-  const [category, setCategory] = useState<"telegram_bot" | "python_script" | "automation">(
-    "telegram_bot"
-  );
-  const [runtime, setRuntime] = useState<"docker" | "systemd" | "script">("docker");
+  const [category, setCategory] = useState<"telegram_bot" | "python_script" | "automation">("telegram_bot");
+  const [runtime, setRuntime] = useState<"docker" | "systemd" | "script">("script");
   const [target, setTarget] = useState("");
   const [schedule, setSchedule] = useState("Sempre attivo (24/7)");
+  const [scheduleCron, setScheduleCron] = useState("");
+  const [autoRestart, setAutoRestart] = useState(true);
+  const [memMb, setMemMb] = useState("256");
   const [description, setDescription] = useState("");
 
   const filtered = useMemo(
@@ -43,10 +45,21 @@ export function WorkloadsPage({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    await onCreate({ name, category, runtime, target, schedule, description });
+    await onCreate({
+      name,
+      category,
+      runtime,
+      target,
+      schedule,
+      schedule_cron: scheduleCron,
+      auto_restart: autoRestart,
+      resource_limits: memMb ? { mem_mb: Number(memMb) } : {},
+      description,
+    });
     setModalOpen(false);
     setName("");
     setTarget("");
+    setScheduleCron("");
     setDescription("");
   }
 
@@ -110,6 +123,7 @@ export function WorkloadsPage({
                       <h3 className="text-sm font-semibold tracking-tight truncate">{w.name}</h3>
                       <div className="text-xs text-zinc-400 font-mono truncate">
                         {w.runtime} · {w.target}
+                        {w.pid ? ` · PID ${w.pid}` : ""}
                       </div>
                     </div>
                   </div>
@@ -118,6 +132,23 @@ export function WorkloadsPage({
                 <p className="text-xs text-zinc-400 leading-relaxed">
                   {w.description || "Servizio gestito su MI9"}
                 </p>
+                <div className="flex flex-wrap gap-1.5 text-[11px] font-mono">
+                  {w.auto_restart && (
+                    <span className="px-2 py-0.5 rounded-full glass-inner text-emerald-300">
+                      auto-restart
+                    </span>
+                  )}
+                  {w.schedule_cron && (
+                    <span className="px-2 py-0.5 rounded-full glass-inner text-sky-300">
+                      cron: {w.schedule_cron}
+                    </span>
+                  )}
+                  {w.resource_limits?.mem_mb && (
+                    <span className="px-2 py-0.5 rounded-full glass-inner text-zinc-300">
+                      max {w.resource_limits.mem_mb} MB
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="px-5 py-3.5 border-t border-white/10 bg-black/20 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -126,15 +157,7 @@ export function WorkloadsPage({
                   <span>{w.schedule}</span>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  {w.runtime === "script" ? (
-                    <button
-                      onClick={() => onAction(w.id, "run")}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full glass-pill"
-                    >
-                      <Play className="w-3 h-3" />
-                      <span>Esegui ora</span>
-                    </button>
-                  ) : w.status === "running" ? (
+                  {w.status === "running" ? (
                     <>
                       <button
                         onClick={() => onAction(w.id, "stop")}
@@ -153,7 +176,7 @@ export function WorkloadsPage({
                     </>
                   ) : (
                     <button
-                      onClick={() => onAction(w.id, "start")}
+                      onClick={() => onAction(w.id, w.runtime === "script" ? "start" : "start")}
                       className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full glass-pill"
                     >
                       <Play className="w-3 h-3" />
@@ -183,10 +206,7 @@ export function WorkloadsPage({
 
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-md"
-            onClick={() => setModalOpen(false)}
-          />
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setModalOpen(false)} />
           <form
             onSubmit={handleSubmit}
             className="relative z-10 w-full max-w-md rounded-[26px] glass-modal p-6 space-y-4"
@@ -215,33 +235,56 @@ export function WorkloadsPage({
                   onChange={(e) => setCategory(e.target.value as typeof category)}
                   className="px-3 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
                 >
-                  <option value="telegram_bot">Bot Telegram</option>
-                  <option value="python_script">Script Python</option>
-                  <option value="automation">Automazione</option>
+                  <option value="telegram_bot" className="bg-zinc-900">Bot Telegram</option>
+                  <option value="python_script" className="bg-zinc-900">Script Python</option>
+                  <option value="automation" className="bg-zinc-900">Automazione</option>
                 </select>
                 <select
                   value={runtime}
                   onChange={(e) => setRuntime(e.target.value as typeof runtime)}
                   className="px-3 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
                 >
-                  <option value="docker">Docker</option>
-                  <option value="systemd">Systemd</option>
-                  <option value="script">Script Python</option>
+                  <option value="script" className="bg-zinc-900">Script Python (Background)</option>
+                  <option value="docker" className="bg-zinc-900">Docker</option>
+                  <option value="systemd" className="bg-zinc-900">Systemd</option>
                 </select>
               </div>
               <input
                 required
-                placeholder="Target (nome container, service systemd o path .py)"
+                placeholder="Target (path /srv/projects/.../bot.py, container o unit)"
                 value={target}
                 onChange={(e) => setTarget(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
               />
+              <div className="grid grid-cols-2 gap-2.5">
+                <input
+                  placeholder="Cron (es. 0 3 * * *)"
+                  value={scheduleCron}
+                  onChange={(e) => setScheduleCron(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
+                />
+                <input
+                  placeholder="Limite RAM MB (es. 256)"
+                  value={memMb}
+                  onChange={(e) => setMemMb(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
+                />
+              </div>
               <input
-                placeholder="Frequenza / Schedule"
+                placeholder="Etichetta frequenza"
                 value={schedule}
                 onChange={(e) => setSchedule(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
               />
+              <label className="flex items-center gap-2 text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoRestart}
+                  onChange={(e) => setAutoRestart(e.target.checked)}
+                  className="accent-sky-400"
+                />
+                <span>Riavvio automatico dopo crash</span>
+              </label>
               <textarea
                 rows={2}
                 placeholder="Descrizione breve..."

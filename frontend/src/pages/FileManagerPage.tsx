@@ -1,0 +1,313 @@
+import React, { useEffect, useState } from "react";
+import {
+  Folder,
+  FileText,
+  Upload,
+  Download,
+  FolderPlus,
+  Trash2,
+  ArrowUp,
+  Save,
+  X,
+} from "lucide-react";
+import { apiFetch, apiUpload } from "../lib/api";
+import { ConfirmModal } from "../components/ConfirmModal";
+import type { FileEntry, FileRoot } from "../types";
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function FileManagerPage({ onToast }: { onToast: (msg: string) => void }) {
+  const [roots, setRoots] = useState<FileRoot[]>([]);
+  const [currentPath, setCurrentPath] = useState("");
+  const [parentPath, setParentPath] = useState("");
+  const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [editor, setEditor] = useState<{ path: string; name: string; content: string } | null>(null);
+  const [mkdirName, setMkdirName] = useState("");
+  const [mkdirOpen, setMkdirOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
+
+  async function loadDir(targetPath: string) {
+    const res = await apiFetch<{ path: string; parent: string; entries: FileEntry[] }>(
+      `/api/files/list?path=${encodeURIComponent(targetPath)}`
+    );
+    setCurrentPath(res.path);
+    setParentPath(res.parent);
+    setEntries(res.entries);
+  }
+
+  useEffect(() => {
+    apiFetch<{ roots: FileRoot[] }>("/api/files/roots")
+      .then((res) => {
+        setRoots(res.roots);
+        if (res.roots.length > 0) loadDir(res.roots[0].path).catch(() => {});
+      })
+      .catch(() => {});
+  }, []);
+
+  async function openFile(entry: FileEntry) {
+    if (entry.is_dir) {
+      await loadDir(entry.path);
+      return;
+    }
+    try {
+      const res = await apiFetch<{ path: string; name: string; content: string }>(
+        `/api/files/read?path=${encodeURIComponent(entry.path)}`
+      );
+      setEditor(res);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "File non modificabile inline");
+    }
+  }
+
+  async function saveEditor() {
+    if (!editor) return;
+    try {
+      await apiFetch("/api/files/write", {
+        method: "PUT",
+        body: JSON.stringify({ path: editor.path, content: editor.content }),
+      });
+      onToast(`File '${editor.name}' salvato`);
+      setEditor(null);
+      await loadDir(currentPath);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore salvataggio");
+    }
+  }
+
+  async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("directory", currentPath);
+    fd.append("file", file);
+    try {
+      await apiUpload("/api/files/upload", fd);
+      onToast(`Caricato '${file.name}'`);
+      await loadDir(currentPath);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore caricamento");
+    } finally {
+      e.target.value = "";
+    }
+  }
+
+  async function handleMkdir(e: React.FormEvent) {
+    e.preventDefault();
+    if (!mkdirName.trim()) return;
+    const sep = currentPath.includes("\\") ? "\\" : "/";
+    const full = `${currentPath}${currentPath.endsWith(sep) ? "" : sep}${mkdirName.trim()}`;
+    try {
+      await apiFetch("/api/files/mkdir", {
+        method: "POST",
+        body: JSON.stringify({ path: full }),
+      });
+      onToast(`Cartella '${mkdirName}' creata`);
+      setMkdirOpen(false);
+      setMkdirName("");
+      await loadDir(currentPath);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore creazione cartella");
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    try {
+      await apiFetch(`/api/files/delete?path=${encodeURIComponent(deleteTarget.path)}`, {
+        method: "DELETE",
+        confirmDestructive: true,
+      });
+      onToast(`Eliminato '${deleteTarget.name}'`);
+      setDeleteTarget(null);
+      await loadDir(currentPath);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore eliminazione");
+    }
+  }
+
+  const isRoot = roots.some((r) => r.path === currentPath);
+
+  return (
+    <div className="space-y-4">
+      {/* Toolbar */}
+      <div className="glass-panel rounded-[22px] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="inline-flex rounded-full glass-inner p-1">
+            {roots.map((r) => (
+              <button
+                key={r.id}
+                onClick={() => loadDir(r.path)}
+                className={`px-3 py-1 rounded-full transition-all ${
+                  currentPath.startsWith(r.path) ? "glass-pill text-white" : "text-zinc-400"
+                }`}
+              >
+                {r.name}
+              </button>
+            ))}
+          </div>
+          {!isRoot && (
+            <button
+              onClick={() => loadDir(parentPath)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full glass-pill"
+            >
+              <ArrowUp className="w-3.5 h-3.5" />
+              <span>Su</span>
+            </button>
+          )}
+          <span className="font-mono text-zinc-400 truncate max-w-md">{currentPath}</span>
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <button
+            onClick={() => setMkdirOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>Nuova Cartella</span>
+          </button>
+          <label className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full glass-cta font-medium cursor-pointer">
+            <Upload className="w-3.5 h-3.5" />
+            <span>Carica File</span>
+            <input type="file" className="hidden" onChange={handleUpload} />
+          </label>
+        </div>
+      </div>
+
+      {/* Directory Listing */}
+      <div className="glass-panel rounded-[22px] overflow-x-auto">
+        <table className="w-full text-left border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-white/10 text-zinc-400">
+              <th className="py-3 px-5 font-medium">Nome</th>
+              <th className="py-3 px-4 font-medium">Dimensione</th>
+              <th className="py-3 px-4 font-medium">Modificato</th>
+              <th className="py-3 px-5 font-medium text-right">Azioni</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-white/10">
+            {entries.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="py-8 text-center text-zinc-500">
+                  Cartella vuota.
+                </td>
+              </tr>
+            ) : (
+              entries.map((e) => (
+                <tr key={e.path} className="hover:bg-white/[0.03] transition-colors">
+                  <td className="py-3 px-5">
+                    <button
+                      onClick={() => openFile(e)}
+                      className="inline-flex items-center gap-2.5 text-left hover:text-sky-300"
+                    >
+                      {e.is_dir ? (
+                        <Folder className="w-4 h-4 text-sky-400" />
+                      ) : (
+                        <FileText className="w-4 h-4 text-zinc-400" />
+                      )}
+                      <span className="font-mono font-medium">{e.name}</span>
+                    </button>
+                  </td>
+                  <td className="py-3 px-4 font-mono tabular-nums text-zinc-400">
+                    {e.is_dir ? "—" : formatBytes(e.size_bytes)}
+                  </td>
+                  <td className="py-3 px-4 font-mono text-zinc-400">
+                    {e.modified_at.replace("T", " ")}
+                  </td>
+                  <td className="py-3 px-5 text-right whitespace-nowrap space-x-1.5">
+                    {!e.is_dir && (
+                      <a
+                        href={`/api/files/download?path=${encodeURIComponent(e.path)}`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Scarica</span>
+                      </a>
+                    )}
+                    <button
+                      onClick={() => setDeleteTarget(e)}
+                      className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Inline Editor Modal */}
+      {editor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setEditor(null)} />
+          <div className="relative z-10 w-full max-w-3xl rounded-[26px] glass-modal p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="font-mono text-sm font-semibold truncate">{editor.path}</div>
+              <button onClick={() => setEditor(null)} className="p-1.5 rounded-full glass-pill">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <textarea
+              rows={18}
+              value={editor.content}
+              onChange={(e) => setEditor({ ...editor, content: e.target.value })}
+              className="w-full p-4 rounded-2xl glass-inner font-mono text-xs text-zinc-100 focus:outline-none"
+            />
+            <div className="flex justify-end gap-2 text-xs">
+              <button onClick={() => setEditor(null)} className="px-4 py-2 rounded-full glass-pill">
+                Annulla
+              </button>
+              <button
+                onClick={saveEditor}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full glass-cta font-medium"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Salva Modifiche</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mkdir Modal */}
+      {mkdirOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setMkdirOpen(false)} />
+          <form onSubmit={handleMkdir} className="relative z-10 w-full max-w-sm rounded-[24px] glass-modal p-6 space-y-4">
+            <h3 className="text-sm font-semibold">Nuova Cartella</h3>
+            <input
+              required
+              autoFocus
+              placeholder="nome-cartella"
+              value={mkdirName}
+              onChange={(e) => setMkdirName(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-xs font-mono text-zinc-100 focus:outline-none"
+            />
+            <div className="flex justify-end gap-2 text-xs">
+              <button type="button" onClick={() => setMkdirOpen(false)} className="px-3.5 py-2 rounded-full glass-pill">
+                Annulla
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-full glass-cta font-medium">
+                Crea
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="Elimina File / Cartella"
+        message={`Confermi l'eliminazione definitiva di '${deleteTarget?.name}'?`}
+        confirmLabel="Elimina"
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={handleConfirmDelete}
+      />
+    </div>
+  );
+}

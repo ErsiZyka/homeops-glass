@@ -1,11 +1,14 @@
 export type TabId =
   | "overview"
+  | "terminal"
+  | "files"
+  | "processes"
   | "coolify"
   | "docker"
   | "workloads"
-  | "terminal"
   | "ai"
   | "ops"
+  | "security"
   | "hardware";
 
 export interface AuthSession {
@@ -94,13 +97,22 @@ export interface DockerContainer {
 export interface CoolifyResource {
   uuid: string;
   name: string;
-  kind: "application" | "service";
+  kind: "application" | "service" | "database";
   fqdn: string;
   git_repository: string;
   git_branch: string;
   status: string;
   build_pack: string;
   last_deploy_at: string;
+}
+
+export interface CoolifyOverview {
+  mode: "live" | "demo";
+  connected: boolean;
+  endpoint: string;
+  token_configured: boolean;
+  error?: string;
+  resources: CoolifyResource[];
 }
 
 export interface ManagedProject {
@@ -115,6 +127,12 @@ export interface ManagedProject {
   docker_container: string;
   status: string;
   deployed_by: string;
+  version: string;
+  previous_version: string;
+  release_history: { version: string; timestamp: string; deployed_by: string }[];
+  ports: string[];
+  health_url: string;
+  resource_limits: { mem_mb?: number; cpus?: number };
   updated_at: string;
   description: string;
 }
@@ -135,10 +153,14 @@ export interface Workload {
   runtime: "docker" | "systemd" | "script";
   target: string;
   schedule: string;
+  schedule_cron: string;
   description: string;
   status: "running" | "idle" | "stopped" | "error";
   last_run: string | null;
   auto_restart: boolean;
+  pid: number | null;
+  last_exit_code: number | null;
+  resource_limits: { mem_mb?: number };
   logs: string[];
 }
 
@@ -190,13 +212,21 @@ export interface OpsOverview {
     id: string;
     name: string;
     database_type: string;
+    strategy: string;
     schedule: string;
-    command: string;
+    schedule_cron: string;
     last_run: string;
     last_status: string;
     last_size_mb: number;
     retention_days: number;
-    history: { timestamp: string; status: string; size_mb: number; duration_s: number }[];
+    history: {
+      timestamp: string;
+      status: string;
+      size_mb: number;
+      duration_s: number;
+      artifact_path?: string;
+      message?: string;
+    }[];
   }[];
   quick_links: {
     id: string;
@@ -217,4 +247,90 @@ export interface HardwareSpecsResponse {
     verified: boolean;
     notes: string;
   }[];
+}
+
+export interface SshProfile {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  auth_type: "key_path" | "private_key" | "password" | "agent";
+  known_hosts_policy: string;
+  source: "env" | "db";
+  created_at: string;
+}
+
+export interface FileRoot {
+  id: string;
+  name: string;
+  path: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  modified_at: string;
+}
+
+export interface OsProcess {
+  pid: number;
+  name: string;
+  user: string;
+  status: string;
+  cpu_percent: number;
+  mem_mb: number;
+  command: string;
+}
+
+export interface SystemdService {
+  unit: string;
+  active: string;
+  sub: string;
+  description: string;
+}
+
+export interface AlertItem {
+  id: string;
+  severity: "critical" | "warning" | "info";
+  source: string;
+  title: string;
+  message: string;
+  acknowledged: boolean;
+  created_at: string;
+  acknowledged_at: string | null;
+}
+
+export interface AgentTokenMeta {
+  id: string;
+  name: string;
+  prefix: string;
+  scopes: string[];
+  expires_at: string | null;
+  revoked: boolean;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  timestamp: string;
+  actor: string;
+  actor_type: string;
+  action: string;
+  resource: string;
+  status: string;
+  ip: string;
+  details: Record<string, unknown>;
+}
+
+export interface PlatformInfo {
+  version: string;
+  git_commit: string;
+  db_path: string;
+  db_size_kb: number;
+  snapshots_count: number;
+  snapshots: { name: string; size_kb: number; created_at: string }[];
 }

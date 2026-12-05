@@ -4,16 +4,23 @@ import { Layout } from "./components/Layout";
 import { LoginPage } from "./components/LoginPage";
 import { CommandPalette, type CommandAction } from "./components/CommandPalette";
 import { LogDrawer } from "./components/LogDrawer";
+import { AlertsDrawer } from "./components/AlertsDrawer";
 import { OverviewPage } from "./pages/OverviewPage";
 import { CoolifyProjectsPage } from "./pages/CoolifyProjectsPage";
 import { DockerPage } from "./pages/DockerPage";
 import { WorkloadsPage } from "./pages/WorkloadsPage";
 import { TerminalPage } from "./pages/TerminalPage";
+import { FileManagerPage } from "./pages/FileManagerPage";
+import { ProcessesPage } from "./pages/ProcessesPage";
 import { AiPage } from "./pages/AiPage";
 import { StorageOpsPage } from "./pages/StorageOpsPage";
+import { SecurityAgentsPage } from "./pages/SecurityAgentsPage";
 import { HardwarePage } from "./pages/HardwarePage";
 import type {
+  AiStatus,
+  AlertItem,
   AuthSession,
+  CoolifyOverview,
   DockerContainer,
   OpsOverview,
   SystemSnapshot,
@@ -55,6 +62,7 @@ export function App() {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [activeTab, setActiveTab] = useState<TabId>("overview");
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [alertsOpen, setAlertsOpen] = useState(false);
   const [toast, setToast] = useState("");
 
   const [snapshot, setSnapshot] = useState<SystemSnapshot | null>(null);
@@ -62,6 +70,9 @@ export function App() {
   const [containers, setContainers] = useState<DockerContainer[]>([]);
   const [workloads, setWorkloads] = useState<Workload[]>([]);
   const [ops, setOps] = useState<OpsOverview | null>(null);
+  const [coolify, setCoolify] = useState<CoolifyOverview | null>(null);
+  const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [alerts, setAlerts] = useState<AlertItem[]>([]);
 
   const [drawer, setDrawer] = useState<{
     open: boolean;
@@ -88,18 +99,24 @@ export function App() {
   }, []);
 
   const loadInitialData = useCallback(async () => {
-    const [snap, hist, dockerRes, wlRes, opsRes] = await Promise.all([
+    const [snap, hist, dockerRes, wlRes, opsRes, coolRes, aiRes, alertRes] = await Promise.all([
       apiFetch<SystemSnapshot>("/api/system/overview"),
       apiFetch<{ points: TelemetryPoint[] }>("/api/system/history"),
       apiFetch<{ containers: DockerContainer[] }>("/api/docker/containers"),
       apiFetch<{ workloads: Workload[] }>("/api/workloads"),
       apiFetch<OpsOverview>("/api/ops/overview"),
+      apiFetch<CoolifyOverview>("/api/coolify/overview"),
+      apiFetch<AiStatus>("/api/ai/status"),
+      apiFetch<{ alerts: AlertItem[] }>("/api/alerts"),
     ]);
     setSnapshot(snap);
     setHistory(hist.points);
     setContainers(dockerRes.containers);
     setWorkloads(wlRes.workloads);
     setOps(opsRes);
+    setCoolify(coolRes);
+    setAiStatus(aiRes);
+    setAlerts(alertRes.alerts);
   }, []);
 
   useEffect(() => {
@@ -107,44 +124,56 @@ export function App() {
     loadInitialData().catch(() => {});
 
     let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
     let pollTimer: number | null = null;
-    try {
-      ws = new WebSocket(buildWsUrl("/ws/telemetry"));
-      ws.onmessage = (ev) => {
-        const snap = JSON.parse(ev.data) as SystemSnapshot;
-        setSnapshot(snap);
-        setHistory((prev) => {
-          const next = [
-            ...prev,
-            {
-              time: snap.timestamp.slice(11, 19),
-              cpu: snap.cpu.usage_percent,
-              ram: snap.memory.percent,
-              igpu: snap.igpu.load_percent,
-              net_rx: snap.network.rx_kbps,
-              net_tx: snap.network.tx_kbps,
-              temp: snap.cpu.temp_c || 0,
-            },
-          ];
-          return next.slice(-40);
-        });
-      };
-      ws.onerror = () => {
+    let cancelled = false;
+
+    const connectWs = () => {
+      if (cancelled) return;
+      try {
+        ws = new WebSocket(buildWsUrl("/ws/telemetry"));
+        ws.onmessage = (ev) => {
+          const snap = JSON.parse(ev.data) as SystemSnapshot;
+          setSnapshot(snap);
+          setHistory((prev) => {
+            const next = [
+              ...prev,
+              {
+                time: snap.timestamp.slice(11, 19),
+                cpu: snap.cpu.usage_percent,
+                ram: snap.memory.percent,
+                igpu: snap.igpu.load_percent,
+                net_rx: snap.network.rx_kbps,
+                net_tx: snap.network.tx_kbps,
+                temp: snap.cpu.temp_c || 0,
+              },
+            ];
+            return next.slice(-40);
+          });
+        };
+        ws.onclose = () => {
+          if (!cancelled) {
+            retryTimer = window.setTimeout(connectWs, 4000);
+          }
+        };
+        ws.onerror = () => {
+          ws?.close();
+        };
+      } catch {
         if (!pollTimer) {
           pollTimer = window.setInterval(() => {
             apiFetch<SystemSnapshot>("/api/system/overview").then(setSnapshot).catch(() => {});
           }, 3000);
         }
-      };
-    } catch {
-      pollTimer = window.setInterval(() => {
-        apiFetch<SystemSnapshot>("/api/system/overview").then(setSnapshot).catch(() => {});
-      }, 3000);
-    }
+      }
+    };
 
+    connectWs();
     return () => {
-      ws?.close();
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
       if (pollTimer) clearInterval(pollTimer);
+      ws?.close();
     };
   }, [session, loadInitialData]);
 
@@ -155,6 +184,7 @@ export function App() {
         setCmdOpen((v) => !v);
       } else if (e.key === "Escape") {
         setCmdOpen(false);
+        setAlertsOpen(false);
         setDrawer((d) => ({ ...d, open: false }));
       }
     };
@@ -223,6 +253,9 @@ export function App() {
     runtime: "docker" | "systemd" | "script";
     target: string;
     schedule: string;
+    schedule_cron: string;
+    auto_restart: boolean;
+    resource_limits: { mem_mb?: number };
     description: string;
   }) {
     await apiFetch("/api/workloads", { method: "POST", body: JSON.stringify(payload) });
@@ -248,6 +281,22 @@ export function App() {
     [showToast]
   );
 
+  const handleRestoreBackup = useCallback(
+    async (jobId: string) => {
+      try {
+        await apiFetch(`/api/ops/backups/${jobId}/restore`, {
+          method: "POST",
+          confirmDestructive: true,
+        });
+        showToast("Backup ripristinato");
+        await loadInitialData();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Errore ripristino");
+      }
+    },
+    [loadInitialData, showToast]
+  );
+
   async function handleAddLink(payload: {
     name: string;
     url: string;
@@ -267,18 +316,37 @@ export function App() {
     setOps(res);
   }
 
+  async function handleAckAlert(id: string) {
+    await apiFetch(`/api/alerts/${id}/ack`, { method: "POST" });
+    setAlerts((prev) => prev.filter((a) => a.id !== id));
+  }
+
+  async function handleEvaluateAlerts() {
+    const res = await apiFetch<{ alerts: AlertItem[] }>("/api/alerts/evaluate", { method: "POST" });
+    setAlerts(res.alerts);
+    showToast("Controllo soglie completato");
+  }
+
   async function handleLogout() {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     setSession(null);
   }
 
+  const firstBackupId = ops?.backups[0]?.id || "bkp-postgres";
+
   const extraCmdActions = useMemo<CommandAction[]>(
     () => [
       {
         id: "cmd-bkp",
-        label: "Esegui Backup PostgreSQL ora",
+        label: "Esegui Backup rapido ora",
         hint: "Backup",
-        run: () => handleRunBackup("bkp-postgres"),
+        run: () => handleRunBackup(firstBackupId),
+      },
+      {
+        id: "cmd-alerts",
+        label: "Apri Centro Notifiche & Alert",
+        hint: "Alert",
+        run: () => setAlertsOpen(true),
       },
       {
         id: "cmd-refresh",
@@ -290,7 +358,7 @@ export function App() {
         },
       },
     ],
-    [handleRunBackup, loadInitialData, showToast]
+    [firstBackupId, handleRunBackup, loadInitialData, showToast]
   );
 
   if (checkingAuth) {
@@ -320,6 +388,8 @@ export function App() {
           onSelectTab={setActiveTab}
           session={session}
           uptimeSeconds={snapshot?.uptime_seconds || 0}
+          alertCount={alerts.length}
+          onOpenAlerts={() => setAlertsOpen(true)}
           onOpenCmd={() => setCmdOpen(true)}
           onLogout={handleLogout}
         >
@@ -330,11 +400,26 @@ export function App() {
               containers={containers}
               workloads={workloads}
               ops={ops}
+              coolify={coolify}
+              aiStatus={aiStatus}
               onNavigate={setActiveTab}
-              onRunQuickBackup={() => handleRunBackup("bkp-postgres")}
+              onRunQuickBackup={() => handleRunBackup(firstBackupId)}
             />
           )}
-          {activeTab === "coolify" && <CoolifyProjectsPage onToast={showToast} />}
+          {activeTab === "terminal" && <TerminalPage onToast={showToast} />}
+          {activeTab === "files" && <FileManagerPage onToast={showToast} />}
+          {activeTab === "processes" && (
+            <ProcessesPage
+              onToast={showToast}
+              onOpenDrawer={(title, lines) => setDrawer({ open: true, title, lines })}
+            />
+          )}
+          {activeTab === "coolify" && (
+            <CoolifyProjectsPage
+              onToast={showToast}
+              onOpenDrawer={(title, lines) => setDrawer({ open: true, title, lines })}
+            />
+          )}
           {activeTab === "docker" && (
             <DockerPage
               containers={containers}
@@ -351,16 +436,18 @@ export function App() {
               onDelete={handleDeleteWorkload}
             />
           )}
-          {activeTab === "terminal" && <TerminalPage />}
           {activeTab === "ai" && <AiPage onToast={showToast} />}
           {activeTab === "ops" && (
             <StorageOpsPage
               ops={ops}
               onRunBackup={handleRunBackup}
+              onRestoreBackup={handleRestoreBackup}
               onAddLink={handleAddLink}
               onDeleteLink={handleDeleteLink}
+              onToast={showToast}
             />
           )}
+          {activeTab === "security" && <SecurityAgentsPage onToast={showToast} />}
           {activeTab === "hardware" && <HardwarePage onToast={showToast} />}
         </Layout>
       </div>
@@ -370,6 +457,14 @@ export function App() {
         onClose={() => setCmdOpen(false)}
         onNavigate={setActiveTab}
         extraActions={extraCmdActions}
+      />
+
+      <AlertsDrawer
+        open={alertsOpen}
+        alerts={alerts}
+        onClose={() => setAlertsOpen(false)}
+        onAck={handleAckAlert}
+        onEvaluate={handleEvaluateAlerts}
       />
 
       <LogDrawer

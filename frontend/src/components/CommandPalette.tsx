@@ -29,12 +29,15 @@ export function CommandPalette({
   const actions = useMemo<CommandAction[]>(() => {
     const navs: CommandAction[] = [
       { id: "nav-overview", label: "Vai a: Panoramica", hint: "Sistema", run: () => onNavigate("overview") },
+      { id: "nav-terminal", label: "Apri Terminale SSH multi-tab", hint: "Shell", run: () => onNavigate("terminal") },
+      { id: "nav-files", label: "Apri File Manager", hint: "File", run: () => onNavigate("files") },
+      { id: "nav-processes", label: "Vai a: Processi & Servizi Systemd", hint: "OS", run: () => onNavigate("processes") },
       { id: "nav-coolify", label: "Vai a: Coolify & Progetti", hint: "Deploy", run: () => onNavigate("coolify") },
       { id: "nav-docker", label: "Vai a: Container Docker", hint: "Docker", run: () => onNavigate("docker") },
       { id: "nav-workloads", label: "Vai a: Bot Telegram & Script", hint: "Automazioni", run: () => onNavigate("workloads") },
-      { id: "nav-terminal", label: "Apri Terminale Web", hint: "Shell", run: () => onNavigate("terminal") },
       { id: "nav-ai", label: "Vai a: AI Locale (Ollama)", hint: "16 GB RAM", run: () => onNavigate("ai") },
       { id: "nav-ops", label: "Vai a: Database & Backup", hint: "Storage", run: () => onNavigate("ops") },
+      { id: "nav-security", label: "Vai a: Sicurezza, Token & Audit Log", hint: "Agenti", run: () => onNavigate("security") },
       { id: "nav-hardware", label: "Vai a: Specifiche Hardware MI9", hint: "Audit", run: () => onNavigate("hardware") },
     ];
     return [...navs, ...extraActions];
@@ -63,7 +66,7 @@ export function CommandPalette({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             autoFocus
-            placeholder="Vai a sezione, apri terminale, esegui azione..."
+            placeholder="Vai a sezione, apri terminale, file manager, sicurezza..."
             className="flex-1 bg-transparent text-xs text-zinc-100 focus:outline-none"
           />
           <button

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Rocket,
   Play,
@@ -10,46 +10,50 @@ import {
   Copy,
   Check,
   FolderGit2,
+  Terminal,
+  SlidersHorizontal,
+  History,
   X,
 } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import { GlassOrbIcon, StatusPill } from "../components/GlassPrimitives";
-import type { AgentKitInfo, CoolifyResource, ManagedProject } from "../types";
+import type { AgentKitInfo, CoolifyOverview, CoolifyResource, ManagedProject } from "../types";
 
 export function CoolifyProjectsPage({
   onToast,
+  onOpenDrawer,
 }: {
   onToast: (msg: string) => void;
+  onOpenDrawer: (title: string, lines: string[]) => void;
 }) {
-  const [resources, setResources] = useState<CoolifyResource[]>([]);
-  const [coolifyConnected, setCoolifyConnected] = useState(false);
-  const [coolifyEndpoint, setCoolifyEndpoint] = useState("");
-  const [tokenConfigured, setTokenConfigured] = useState(false);
+  const [coolify, setCoolify] = useState<CoolifyOverview | null>(null);
+  const [kindFilter, setKindFilter] = useState<"all" | "application" | "service" | "database">("all");
   const [projects, setProjects] = useState<ManagedProject[]>([]);
   const [kitOpen, setKitOpen] = useState(false);
   const [kitInfo, setKitInfo] = useState<AgentKitInfo | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const [envModal, setEnvModal] = useState<{ uuid: string; name: string; envs: { key: string; value: string }[] } | null>(null);
+  const [newEnvKey, setNewEnvKey] = useState("");
+  const [newEnvVal, setNewEnvVal] = useState("");
+
   async function loadAll() {
     const [coolData, projData] = await Promise.all([
-      apiFetch<{
-        connected: boolean;
-        endpoint: string;
-        token_configured: boolean;
-        resources: CoolifyResource[];
-      }>("/api/coolify/overview"),
+      apiFetch<CoolifyOverview>("/api/coolify/overview"),
       apiFetch<{ projects: ManagedProject[] }>("/api/projects"),
     ]);
-    setResources(coolData.resources);
-    setCoolifyConnected(coolData.connected);
-    setCoolifyEndpoint(coolData.endpoint);
-    setTokenConfigured(coolData.token_configured);
+    setCoolify(coolData);
     setProjects(projData.projects);
   }
 
   useEffect(() => {
     loadAll().catch(() => {});
   }, []);
+
+  const filteredResources = useMemo(() => {
+    const list = coolify?.resources || [];
+    return kindFilter === "all" ? list : list.filter((r) => r.kind === kindFilter);
+  }, [coolify, kindFilter]);
 
   async function handleCoolifyAction(
     res: CoolifyResource,
@@ -63,6 +67,74 @@ export function CoolifyProjectsPage({
       await loadAll();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Errore Coolify");
+    }
+  }
+
+  async function openCoolifyLogs(res: CoolifyResource) {
+    try {
+      const data = await apiFetch<{ lines: string[] }>(
+        `/api/coolify/resources/${res.uuid}/logs?kind=${res.kind}`
+      );
+      onOpenDrawer(`Coolify: ${res.name}`, data.lines);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore lettura log Coolify");
+    }
+  }
+
+  async function openCoolifyEnvs(res: CoolifyResource) {
+    try {
+      const data = await apiFetch<{ envs: { key: string; value: string }[] }>(
+        `/api/coolify/resources/${res.uuid}/envs`
+      );
+      setEnvModal({ uuid: res.uuid, name: res.name, envs: data.envs });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore lettura env");
+    }
+  }
+
+  async function saveCoolifyEnv(e: React.FormEvent) {
+    e.preventDefault();
+    if (!envModal || !newEnvKey.trim()) return;
+    try {
+      await apiFetch(`/api/coolify/resources/${envModal.uuid}/envs`, {
+        method: "POST",
+        body: JSON.stringify({ key: newEnvKey.trim(), value: newEnvVal }),
+      });
+      const updated = await apiFetch<{ envs: { key: string; value: string }[] }>(
+        `/api/coolify/resources/${envModal.uuid}/envs`
+      );
+      setEnvModal({ ...envModal, envs: updated.envs });
+      setNewEnvKey("");
+      setNewEnvVal("");
+      onToast("Variabile salvata su Coolify");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore salvataggio env");
+    }
+  }
+
+  async function handleProjectLogs(slug: string) {
+    try {
+      const data = await apiFetch<{ lines: string[] }>(`/api/agent/projects/${slug}/logs`);
+      onOpenDrawer(`Progetto: ${slug}`, data.lines);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Impossibile leggere log progetto");
+    }
+  }
+
+  async function handleProjectRollback(p: ManagedProject) {
+    if (!p.previous_version) {
+      onToast("Nessuna versione precedente disponibile per rollback");
+      return;
+    }
+    try {
+      await apiFetch(`/api/agent/projects/${p.slug}/rollback`, {
+        method: "POST",
+        body: JSON.stringify({ version: p.previous_version }),
+      });
+      onToast(`Rollback ${p.slug} -> ${p.previous_version} completato`);
+      await loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore rollback");
     }
   }
 
@@ -106,20 +178,22 @@ export function CoolifyProjectsPage({
               <span className="text-sm font-semibold tracking-tight">Integrazione Coolify</span>
               <span
                 className={`text-xs px-2.5 py-0.5 rounded-full font-mono ${
-                  coolifyConnected
+                  coolify?.connected
                     ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-sky-500/15 text-sky-300"
+                    : coolify?.error
+                      ? "bg-rose-500/15 text-rose-300"
+                      : "bg-sky-500/15 text-sky-300"
                 }`}
               >
-                {coolifyConnected
+                {coolify?.connected
                   ? "API Connessa"
-                  : tokenConfigured
-                    ? "Endpoint non raggiungibile"
+                  : coolify?.error
+                    ? coolify.error
                     : "Preview (imposta COOLIFY_API_TOKEN)"}
               </span>
             </div>
             <div className="text-xs text-zinc-400 font-mono truncate mt-0.5">
-              Endpoint: {coolifyEndpoint || "http://host.docker.internal:8000"}
+              Endpoint: {coolify?.endpoint || "http://host.docker.internal:8000"}
             </div>
           </div>
         </div>
@@ -133,11 +207,32 @@ export function CoolifyProjectsPage({
         </button>
       </section>
 
-      {/* Coolify Apps & Services Table */}
+      {/* Coolify Apps, Services & Databases Table */}
       <section className="glass-panel rounded-[22px] overflow-x-auto">
-        <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between">
-          <h2 className="text-sm font-semibold tracking-tight">Applicazioni & Servizi Coolify</h2>
-          <span className="text-xs font-mono text-zinc-400">{resources.length} risorse</span>
+        <div className="px-5 py-3.5 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-sm font-semibold tracking-tight">
+            Applicazioni, Servizi & Database Coolify
+          </h2>
+          <div className="inline-flex rounded-full glass-inner p-1 text-xs">
+            {(
+              [
+                ["all", "Tutti"],
+                ["application", "App"],
+                ["service", "Servizi"],
+                ["database", "Database"],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                onClick={() => setKindFilter(k)}
+                className={`px-3 py-1 rounded-full transition-all ${
+                  kindFilter === k ? "glass-pill text-white" : "text-zinc-400"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
         </div>
         <table className="w-full text-left border-collapse text-xs">
           <thead>
@@ -150,7 +245,7 @@ export function CoolifyProjectsPage({
             </tr>
           </thead>
           <tbody className="divide-y divide-white/10">
-            {resources.map((r) => {
+            {filteredResources.map((r) => {
               const isRunning = r.status.toLowerCase().startsWith("running");
               return (
                 <tr key={r.uuid} className="hover:bg-white/[0.03] transition-colors">
@@ -217,6 +312,22 @@ export function CoolifyProjectsPage({
                           <span>Avvia</span>
                         </button>
                       )}
+                      <button
+                        onClick={() => openCoolifyLogs(r)}
+                        className="p-1.5 rounded-full glass-pill"
+                        title="Log Coolify"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                      </button>
+                      {r.kind === "application" && (
+                        <button
+                          onClick={() => openCoolifyEnvs(r)}
+                          className="p-1.5 rounded-full glass-pill"
+                          title="Variabili d'ambiente"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -226,15 +337,15 @@ export function CoolifyProjectsPage({
         </table>
       </section>
 
-      {/* Managed Projects Registered by Agents */}
+      {/* Managed Projects with Versions, Rollback & Logs */}
       <section className="space-y-3">
         <div className="flex items-center justify-between px-1">
           <div>
             <h2 className="text-sm font-semibold tracking-tight">
-              Progetti Trasferiti & Registrati sul Server
+              Progetti Gestiti & Versioni (Deploy Agenti)
             </h2>
             <p className="text-xs text-zinc-400">
-              Ogni progetto inviato da un Agente AI tramite <code className="font-mono">/api/agent/register</code> compare qui automaticamente.
+              Release versionate in <code className="font-mono">/srv/projects/&lt;slug&gt;</code> con rollback e log diretti.
             </p>
           </div>
           <span className="text-xs font-mono text-zinc-400">{projects.length} progetti</span>
@@ -253,9 +364,15 @@ export function CoolifyProjectsPage({
                       <FolderGit2 className="w-4 h-4" />
                     </GlassOrbIcon>
                     <div className="min-w-0">
-                      <h3 className="text-sm font-semibold truncate">{p.name}</h3>
+                      <div className="flex items-center gap-1.5">
+                        <h3 className="text-sm font-semibold truncate">{p.name}</h3>
+                        <span className="px-2 py-0.5 rounded-full glass-inner text-[11px] font-mono text-sky-300">
+                          {p.version || "v1"}
+                        </span>
+                      </div>
                       <div className="text-xs text-zinc-400 font-mono truncate">
                         {p.runtime} · {p.type}
+                        {p.resource_limits?.mem_mb ? ` · ${p.resource_limits.mem_mb} MB` : ""}
                       </div>
                     </div>
                   </div>
@@ -269,17 +386,35 @@ export function CoolifyProjectsPage({
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-white/10 flex items-center justify-between text-xs">
+              <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-zinc-500 font-mono">by {p.deployed_by}</span>
                 <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => handleProjectLogs(p.slug)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill"
+                    title="Vedi log"
+                  >
+                    <Terminal className="w-3 h-3" />
+                    <span>Log</span>
+                  </button>
+                  {p.previous_version && (
+                    <button
+                      onClick={() => handleProjectRollback(p)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill text-amber-200"
+                      title={`Rollback a ${p.previous_version}`}
+                    >
+                      <History className="w-3 h-3" />
+                      <span>Rollback</span>
+                    </button>
+                  )}
                   {p.url && (
                     <a
                       href={p.url}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill"
+                      className="p-1.5 rounded-full glass-pill"
+                      title="Apri URL"
                     >
-                      <span>Apri</span>
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   )}
@@ -297,44 +432,77 @@ export function CoolifyProjectsPage({
         </div>
       </section>
 
-      {/* Agent Auto-Deploy Kit Modal */}
+      {/* Coolify Env Vars Modal */}
+      {envModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setEnvModal(null)} />
+          <div className="relative z-10 w-full max-w-lg rounded-[26px] glass-modal p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Variabili d'ambiente · {envModal.name}</h3>
+              <button onClick={() => setEnvModal(null)} className="p-1.5 rounded-full glass-pill">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="max-h-48 overflow-y-auto space-y-1.5 text-xs font-mono">
+              {envModal.envs.length === 0 ? (
+                <div className="text-zinc-400">Nessuna variabile configurata.</div>
+              ) : (
+                envModal.envs.map((ev) => (
+                  <div key={ev.key} className="p-2.5 rounded-xl glass-inner flex justify-between gap-3">
+                    <span className="text-sky-300">{ev.key}</span>
+                    <span className="text-zinc-300 truncate">{ev.value}</span>
+                  </div>
+                ))
+              )}
+            </div>
+            <form onSubmit={saveCoolifyEnv} className="flex gap-2 text-xs">
+              <input
+                required
+                placeholder="KEY"
+                value={newEnvKey}
+                onChange={(e) => setNewEnvKey(e.target.value)}
+                className="w-1/3 px-3 py-2 rounded-xl glass-inner font-mono focus:outline-none"
+              />
+              <input
+                placeholder="VALUE"
+                value={newEnvVal}
+                onChange={(e) => setNewEnvVal(e.target.value)}
+                className="flex-1 px-3 py-2 rounded-xl glass-inner font-mono focus:outline-none"
+              />
+              <button type="submit" className="px-4 py-2 rounded-full glass-cta font-medium">
+                Salva
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Agent Kit Modal */}
       {kitOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-md"
-            onClick={() => setKitOpen(false)}
-          />
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setKitOpen(false)} />
           <div className="relative z-10 w-full max-w-2xl rounded-[26px] glass-modal p-6 space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-base font-semibold tracking-tight">
-                  Kit Auto-Deploy per Agenti AI
-                </h3>
+                <h3 className="text-base font-semibold tracking-tight">Kit Auto-Deploy per Agenti AI</h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Dai questo prompt al tuo agente quando vuoi trasferire un nuovo progetto o bot sul Mini PC MI9.
+                  Per token scoped revocabili e file MCP pronti usa la sezione Sicurezza & Agenti.
                 </p>
               </div>
               <button onClick={() => setKitOpen(false)} className="p-1.5 rounded-full glass-pill">
                 <X className="w-4 h-4" />
               </button>
             </div>
-
             {kitInfo && (
               <div className="space-y-4 text-xs">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-medium text-zinc-200">
-                      1. Prompt pronto per il tuo Agente
-                    </span>
+                    <span className="font-medium text-zinc-200">Prompt operativo per il Coding Agent</span>
                     <button
                       onClick={() => copyText("prompt", kitInfo.agent_prompt)}
                       className="inline-flex items-center gap-1 px-3 py-1 rounded-full glass-pill"
                     >
-                      {copiedKey === "prompt" ? (
-                        <Check className="w-3 h-3 text-emerald-400" />
-                      ) : (
-                        <Copy className="w-3 h-3" />
-                      )}
+                      {copiedKey === "prompt" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                       <span>Copia prompt</span>
                     </button>
                   </div>
@@ -342,41 +510,12 @@ export function CoolifyProjectsPage({
                     {kitInfo.agent_prompt}
                   </div>
                 </div>
-
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-zinc-200">
-                      2. Manifest <code className="font-mono">mi9.project.json</code>
-                    </span>
-                    <button
-                      onClick={() =>
-                        copyText("manifest", JSON.stringify(kitInfo.manifest_example, null, 2))
-                      }
-                      className="inline-flex items-center gap-1 px-3 py-1 rounded-full glass-pill"
-                    >
-                      {copiedKey === "manifest" ? (
-                        <Check className="w-3 h-3 text-emerald-400" />
-                      ) : (
-                        <Copy className="w-3 h-3" />
-                      )}
-                      <span>Copia JSON</span>
-                    </button>
-                  </div>
-                  <pre className="p-3.5 rounded-2xl glass-inner font-mono text-zinc-300 overflow-x-auto">
-                    {JSON.stringify(kitInfo.manifest_example, null, 2)}
-                  </pre>
-                </div>
-
                 <div className="p-3.5 rounded-2xl glass-inner space-y-1 text-zinc-400">
                   <div>
-                    Endpoint registrazione:{" "}
-                    <code className="font-mono text-zinc-200">{kitInfo.register_endpoint}</code>
+                    Endpoint registrazione: <code className="font-mono text-zinc-200">{kitInfo.register_endpoint}</code>
                   </div>
                   <div>
-                    Header sicurezza:{" "}
-                    <code className="font-mono text-zinc-200">{kitInfo.header_name}</code> (definito
-                    in <code className="font-mono">.env</code> come{" "}
-                    <code className="font-mono">AGENT_API_KEY</code>)
+                    Directory server: <code className="font-mono text-zinc-200">{kitInfo.projects_dir}</code>
                   </div>
                 </div>
               </div>

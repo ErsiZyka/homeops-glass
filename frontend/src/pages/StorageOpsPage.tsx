@@ -1,16 +1,21 @@
-import React, { useState } from "react";
-import { Database, Play, Globe, ExternalLink, Trash2, Plus, X } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Database, Play, Globe, ExternalLink, Trash2, Plus, RotateCcw, HardDriveDownload, X } from "lucide-react";
+import { apiFetch } from "../lib/api";
 import { GlassOrbIcon, StatusPill } from "../components/GlassPrimitives";
-import type { OpsOverview } from "../types";
+import { ConfirmModal } from "../components/ConfirmModal";
+import type { OpsOverview, PlatformInfo } from "../types";
 
 export function StorageOpsPage({
   ops,
   onRunBackup,
+  onRestoreBackup,
   onAddLink,
   onDeleteLink,
+  onToast,
 }: {
   ops: OpsOverview | null;
   onRunBackup: (jobId: string) => Promise<void>;
+  onRestoreBackup: (jobId: string) => Promise<void>;
   onAddLink: (payload: {
     name: string;
     url: string;
@@ -18,12 +23,26 @@ export function StorageOpsPage({
     description: string;
   }) => Promise<void>;
   onDeleteLink: (id: string) => Promise<void>;
+  onToast: (msg: string) => void;
 }) {
   const [linkModal, setLinkModal] = useState(false);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("http://");
   const [category, setCategory] = useState("Siti Web");
   const [description, setDescription] = useState("");
+
+  const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
+  const [confirmRestoreJob, setConfirmRestoreJob] = useState<{ id: string; name: string } | null>(null);
+  const [confirmPlatformSnap, setConfirmPlatformSnap] = useState<string | null>(null);
+
+  async function loadPlatform() {
+    const info = await apiFetch<PlatformInfo>("/api/platform/info");
+    setPlatformInfo(info);
+  }
+
+  useEffect(() => {
+    loadPlatform().catch(() => {});
+  }, []);
 
   if (!ops) {
     return (
@@ -40,6 +59,31 @@ export function StorageOpsPage({
     setName("");
     setUrl("http://");
     setDescription("");
+  }
+
+  async function handleCreatePlatformSnapshot() {
+    try {
+      const res = await apiFetch<{ name: string }>("/api/platform/snapshot", { method: "POST" });
+      onToast(`Snapshot creato: ${res.name}`);
+      await loadPlatform();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore snapshot");
+    }
+  }
+
+  async function handleRestorePlatformSnapshot(snapName: string) {
+    try {
+      await apiFetch("/api/platform/restore", {
+        method: "POST",
+        confirmDestructive: true,
+        body: JSON.stringify({ name: snapName }),
+      });
+      onToast(`Piattaforma ripristinata da ${snapName}`);
+      setConfirmPlatformSnap(null);
+      await loadPlatform();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore ripristino");
+    }
   }
 
   const segmentColor: Record<string, string> = {
@@ -76,7 +120,7 @@ export function StorageOpsPage({
         ))}
       </section>
 
-      {/* SSD 256 GB Breakdown */}
+      {/* SSD Breakdown */}
       <section className="glass-panel rounded-[22px] p-5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold tracking-tight">
@@ -92,7 +136,7 @@ export function StorageOpsPage({
               key={seg.label}
               className="h-full first:rounded-l-full last:rounded-r-full"
               style={{
-                width: `${((seg.gb / ops.ssd_breakdown.total_gb) * 100).toFixed(1)}%`,
+                width: `${((seg.gb / Math.max(1, ops.ssd_breakdown.total_gb)) * 100).toFixed(1)}%`,
                 backgroundColor: segmentColor[seg.color] || "#38bdf8",
               }}
               title={`${seg.label}: ${seg.gb} GB`}
@@ -112,11 +156,11 @@ export function StorageOpsPage({
         </div>
       </section>
 
-      {/* Backup Jobs Table */}
+      {/* Backup & Restore Jobs Table */}
       <section className="glass-panel rounded-[22px] overflow-x-auto">
         <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between">
-          <h2 className="text-sm font-semibold tracking-tight">Job di Backup</h2>
-          <span className="text-xs text-zinc-400">Rotazione automatica</span>
+          <h2 className="text-sm font-semibold tracking-tight">Job di Backup & Ripristino</h2>
+          <span className="text-xs text-zinc-400">Scheduler APScheduler attivo</span>
         </div>
         <table className="w-full text-left border-collapse text-xs">
           <thead>
@@ -124,7 +168,7 @@ export function StorageOpsPage({
               <th className="py-3 px-5 font-medium">Job</th>
               <th className="py-3 px-4 font-medium">Pianificazione</th>
               <th className="py-3 px-4 font-medium">Ultimo Run</th>
-              <th className="py-3 px-5 font-medium text-right">Azione</th>
+              <th className="py-3 px-5 font-medium text-right">Azioni</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-white/10">
@@ -136,22 +180,75 @@ export function StorageOpsPage({
                 </td>
                 <td className="py-3.5 px-4 text-zinc-400">{b.schedule}</td>
                 <td className="py-3.5 px-4 font-mono tabular-nums">
-                  {b.last_run.slice(0, 19).replace("T", " ")} · {b.last_size_mb} MB
+                  {b.last_run ? b.last_run.slice(0, 19).replace("T", " ") : "Mai"} · {b.last_size_mb} MB
                 </td>
-                <td className="py-3.5 px-5 text-right">
-                  <button
-                    onClick={() => onRunBackup(b.id)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full glass-pill"
-                  >
-                    <Play className="w-3 h-3" />
-                    <span>Esegui Backup</span>
-                  </button>
+                <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      onClick={() => onRunBackup(b.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill"
+                    >
+                      <Play className="w-3 h-3" />
+                      <span>Esegui</span>
+                    </button>
+                    <button
+                      onClick={() => setConfirmRestoreJob({ id: b.id, name: b.name })}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill text-amber-200"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Ripristina</span>
+                    </button>
+                  </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       </section>
+
+      {/* Platform Snapshot & Maintenance */}
+      {platformInfo && (
+        <section className="glass-panel rounded-[22px] p-5 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold tracking-tight">
+                Snapshot & Ripristino Piattaforma MI9 Control
+              </h2>
+              <p className="text-xs text-zinc-400 font-mono mt-0.5">
+                v{platformInfo.version} · commit {platformInfo.git_commit} · DB {platformInfo.db_size_kb} KB
+              </p>
+            </div>
+            <button
+              onClick={handleCreatePlatformSnapshot}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full glass-cta text-xs font-medium"
+            >
+              <HardDriveDownload className="w-3.5 h-3.5" />
+              <span>Crea Snapshot Ora</span>
+            </button>
+          </div>
+          {platformInfo.snapshots.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+              {platformInfo.snapshots.slice(0, 4).map((s) => (
+                <div
+                  key={s.name}
+                  className="p-3 rounded-2xl glass-inner flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono truncate">{s.name}</div>
+                    <div className="text-zinc-400 font-mono">{s.size_kb} KB</div>
+                  </div>
+                  <button
+                    onClick={() => setConfirmPlatformSnap(s.name)}
+                    className="px-3 py-1 rounded-full glass-pill text-amber-200 shrink-0"
+                  >
+                    Ripristina
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Quick Links */}
       <section className="glass-panel rounded-[22px] p-5 space-y-3.5">
@@ -204,23 +301,37 @@ export function StorageOpsPage({
         </div>
       </section>
 
+      <ConfirmModal
+        open={Boolean(confirmRestoreJob)}
+        title="Ripristina Backup"
+        message={`Vuoi ripristinare l'ultimo archivio per '${confirmRestoreJob?.name}'? Verrà creata una copia di sicurezza prima della sovrascrittura.`}
+        confirmLabel="Ripristina Backup"
+        onCancel={() => setConfirmRestoreJob(null)}
+        onConfirm={async () => {
+          if (confirmRestoreJob) await onRestoreBackup(confirmRestoreJob.id);
+          setConfirmRestoreJob(null);
+        }}
+      />
+
+      <ConfirmModal
+        open={Boolean(confirmPlatformSnap)}
+        title="Ripristina Snapshot Piattaforma"
+        message={`Confermi il ripristino del database MI9 Control dallo snapshot '${confirmPlatformSnap}'?`}
+        confirmLabel="Ripristina Snapshot"
+        onCancel={() => setConfirmPlatformSnap(null)}
+        onConfirm={() => confirmPlatformSnap && handleRestorePlatformSnapshot(confirmPlatformSnap)}
+      />
+
       {linkModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-md"
-            onClick={() => setLinkModal(false)}
-          />
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setLinkModal(false)} />
           <form
             onSubmit={submitLink}
             className="relative z-10 w-full max-w-sm rounded-[26px] glass-modal p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">Nuovo Quick Link</h3>
-              <button
-                type="button"
-                onClick={() => setLinkModal(false)}
-                className="p-1.5 rounded-full glass-pill"
-              >
+              <button type="button" onClick={() => setLinkModal(false)} className="p-1.5 rounded-full glass-pill">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>

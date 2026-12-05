@@ -25,6 +25,8 @@ import {
 } from "recharts";
 import { GlassOrbIcon, MiniSparkline, StatusPill } from "../components/GlassPrimitives";
 import type {
+  AiStatus,
+  CoolifyOverview,
   DockerContainer,
   OpsOverview,
   SystemSnapshot,
@@ -39,6 +41,8 @@ export function OverviewPage({
   containers,
   workloads,
   ops,
+  coolify,
+  aiStatus,
   onNavigate,
   onRunQuickBackup,
 }: {
@@ -47,6 +51,8 @@ export function OverviewPage({
   containers: DockerContainer[];
   workloads: Workload[];
   ops: OpsOverview | null;
+  coolify: CoolifyOverview | null;
+  aiStatus: AiStatus | null;
   onNavigate: (tab: TabId) => void;
   onRunQuickBackup: () => void;
 }) {
@@ -70,6 +76,24 @@ export function OverviewPage({
     t0: threads[i * 2] ?? 0,
     t1: threads[i * 2 + 1] ?? 0,
   }));
+
+  const coolifyStatus = coolify?.connected
+    ? "running"
+    : coolify?.mode === "demo"
+      ? "idle"
+      : "stopped";
+  const coolifyMeta = coolify?.connected
+    ? `${coolify.resources.length} risorse connesse`
+    : coolify?.error || (coolify?.mode === "demo" ? `${coolify.resources.length} risorse (Preview)` : "Non connesso");
+
+  const aiHealth = aiStatus?.online ? "running" : "stopped";
+  const aiMeta = aiStatus?.online
+    ? `${aiStatus.loaded_models.length} in RAM · ${aiStatus.installed_models.length} installati`
+    : "Ollama non raggiungibile";
+
+  const dbOnlineCount = (ops?.databases || []).filter((d) => d.status === "online").length;
+  const dbTotalCount = (ops?.databases || []).length;
+  const dbHealth = dbTotalCount === 0 ? "idle" : dbOnlineCount === dbTotalCount ? "running" : dbOnlineCount > 0 ? "idle" : "stopped";
 
   return (
     <div className="space-y-5">
@@ -103,7 +127,7 @@ export function OverviewPage({
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full glass-pill"
           >
             <Terminal className="w-3.5 h-3.5" />
-            <span>Terminale</span>
+            <span>Terminale SSH</span>
           </button>
           <button
             onClick={onRunQuickBackup}
@@ -130,7 +154,7 @@ export function OverviewPage({
               <GlassOrbIcon accent="#38bdf8">
                 <Cpu className="w-4 h-4" />
               </GlassOrbIcon>
-              <span>CPU 7640HS</span>
+              <span>CPU</span>
             </div>
             <span className="text-xs font-mono px-2.5 py-0.5 rounded-full glass-inner tabular-nums">
               {snapshot.cpu.temp_c !== null ? `${snapshot.cpu.temp_c.toFixed(1)}°C` : "Zen 4"}
@@ -382,7 +406,7 @@ export function OverviewPage({
         </div>
       </section>
 
-      {/* Bottom Stack Health + Quick Links */}
+      {/* Bottom Stack Health (Real Data) + Quick Links */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="glass-panel rounded-[22px] p-5 space-y-3.5">
           <div className="flex items-center justify-between">
@@ -395,15 +419,15 @@ export function OverviewPage({
             {[
               {
                 name: "Coolify & Progetti",
-                meta: "Deploy automatici, app & domini",
-                status: "running",
+                meta: coolifyMeta,
+                status: coolifyStatus,
                 tab: "coolify" as TabId,
                 icon: <Rocket className="w-4 h-4" />,
                 color: "#38bdf8",
               },
               {
                 name: "Bot Telegram & Script Python",
-                meta: `${runningW} servizi 24/7 operativi`,
+                meta: `${runningW} / ${workloads.length} servizi attivi`,
                 status: runningW > 0 ? "running" : "idle",
                 tab: "workloads" as TabId,
                 icon: <Bot className="w-4 h-4" />,
@@ -411,16 +435,16 @@ export function OverviewPage({
               },
               {
                 name: "AI Locale (Ollama)",
-                meta: "Budget memoria condivisa 16 GB",
-                status: "running",
+                meta: aiMeta,
+                status: aiHealth,
                 tab: "ai" as TabId,
                 icon: <Sparkles className="w-4 h-4" />,
                 color: "#c084fc",
               },
               {
                 name: "Database & Backup",
-                meta: "PostgreSQL · Redis · SQLite",
-                status: "running",
+                meta: `${dbOnlineCount}/${dbTotalCount} database online`,
+                status: dbHealth,
                 tab: "ops" as TabId,
                 icon: <Database className="w-4 h-4" />,
                 color: "#818cf8",

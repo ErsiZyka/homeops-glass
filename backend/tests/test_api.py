@@ -15,13 +15,16 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.db import db  # noqa: E402
 from app.main import app  # noqa: E402
-from app.store import store  # noqa: E402
+from app.security import login_rate_limiter  # noqa: E402
 
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    monkeypatch.setattr(store, "_override_file", tmp_path / "test_state.json")
+    monkeypatch.setattr(db, "_override_path", tmp_path / "test_mi9.db")
+    monkeypatch.setattr(db, "_initialized_paths", set())
+    login_rate_limiter._failures.clear()
     with TestClient(app) as tc:
         yield tc
 
@@ -167,7 +170,6 @@ def test_ai_ops_and_terminal_ws(client: TestClient) -> None:
     lid = link.json()["link"]["id"]
     assert client.delete(f"/api/ops/links/{lid}").status_code == 200
 
-    # WebSocket terminal requires auth cookie (already set on client)
     with client.websocket_connect("/ws/terminal") as ws:
         banner = ws.receive_text()
         assert "MI9" in banner or "mi9" in banner

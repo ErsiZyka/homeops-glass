@@ -1,13 +1,16 @@
-"""FastAPI application entrypoint serving API, WebSockets, and built SPA."""
+"""FastAPI application entrypoint with fail-closed production check & protected docs."""
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.auth import get_current_user
 from app.config import PROJECT_ROOT, get_settings
 from app.routers import (
     ai,
@@ -24,11 +27,20 @@ from app.services.system_monitor import is_demo_mode
 
 settings = get_settings()
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    settings.validate_production_security()
+    yield
+
+
 app = FastAPI(
     title="MI9 Control API",
-    version="1.0.0",
-    docs_url="/api/docs",
-    openapi_url="/api/openapi.json",
+    version="2.0.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -47,6 +59,20 @@ def health() -> dict[str, Any]:
         "server": settings.server_name,
         "mode": "demo" if is_demo_mode() else "live",
     }
+
+
+@app.get("/api/openapi.json", include_in_schema=False)
+def protected_openapi(
+    _: str | None = Depends(get_current_user) if settings.demo_mode == "false" else None,
+) -> JSONResponse:
+    return JSONResponse(app.openapi())
+
+
+@app.get("/api/docs", include_in_schema=False)
+def protected_docs(
+    _: str | None = Depends(get_current_user) if settings.demo_mode == "false" else None,
+) -> HTMLResponse:
+    return get_swagger_ui_html(openapi_url="/api/openapi.json", title="MI9 Control API")
 
 
 app.include_router(auth.router)

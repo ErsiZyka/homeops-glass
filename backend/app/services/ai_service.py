@@ -1,4 +1,4 @@
-"""Local AI (Ollama) model monitoring, 16 GB RAM budget calculation, and prompt test."""
+"""Local AI (Ollama) model monitoring, real RAM budget calculation, and prompt test."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import time
 from typing import Any
 
 import httpx
+import psutil
 
 from app.config import get_settings
+from app.services.system_monitor import is_demo_mode
 
 _mock_lock = threading.RLock()
 _MOCK_INSTALLED = [
@@ -55,18 +57,27 @@ _MOCK_LOADED = [
 ]
 
 
-def _build_memory_budget(loaded: list[dict[str, Any]], total_ram_gb: float = 16.0) -> dict[str, Any]:
+def _build_memory_budget(loaded: list[dict[str, Any]], live: bool) -> dict[str, Any]:
     ai_ram_gb = round(sum(float(m.get("size_gb", 0.0)) for m in loaded), 2)
-    os_services_gb = 4.85
-    free_gb = round(max(0.0, total_ram_gb - os_services_gb - ai_ram_gb), 2)
+    if live:
+        mem = psutil.virtual_memory()
+        total_ram_gb = round(mem.total / (1024**3), 2)
+        used_total_gb = round(mem.used / (1024**3), 2)
+        os_services_gb = round(max(0.0, used_total_gb - ai_ram_gb), 2)
+        free_gb = round(mem.available / (1024**3), 2)
+    else:
+        total_ram_gb = 16.0
+        os_services_gb = 4.85
+        free_gb = round(max(0.0, total_ram_gb - os_services_gb - ai_ram_gb), 2)
+
     return {
         "total_gb": total_ram_gb,
         "os_and_containers_gb": os_services_gb,
         "ai_loaded_gb": ai_ram_gb,
         "free_headroom_gb": free_gb,
         "recommendation": (
-            "Su MI9 (16 GB condivisi con Radeon 760M) i modelli 3B–7B Q4_K_M girano in sicurezza; "
-            "evita modelli > 9B contemporaneamente ai container PostgreSQL/Coolify."
+            f"Memoria totale {total_ram_gb:.0f} GB (condivisa con Radeon 760M): "
+            "i modelli 3B–7B Q4_K_M girano in sicurezza; evita modelli > 9B insieme ai DB/Coolify."
         ),
     }
 
@@ -74,6 +85,7 @@ def _build_memory_budget(loaded: list[dict[str, Any]], total_ram_gb: float = 16.
 async def get_ai_status() -> dict[str, Any]:
     settings = get_settings()
     base_url = settings.ollama_url.rstrip("/")
+    live_host = not is_demo_mode()
 
     if settings.demo_mode != "true":
         try:
@@ -109,7 +121,7 @@ async def get_ai_status() -> dict[str, Any]:
                         "endpoint": base_url,
                         "installed_models": installed,
                         "loaded_models": loaded,
-                        "memory_budget": _build_memory_budget(loaded),
+                        "memory_budget": _build_memory_budget(loaded, live=live_host),
                     }
         except Exception:
             if settings.demo_mode == "false":
@@ -119,7 +131,7 @@ async def get_ai_status() -> dict[str, Any]:
                     "endpoint": base_url,
                     "installed_models": [],
                     "loaded_models": [],
-                    "memory_budget": _build_memory_budget([]),
+                    "memory_budget": _build_memory_budget([], live=live_host),
                 }
 
     with _mock_lock:
@@ -131,7 +143,7 @@ async def get_ai_status() -> dict[str, Any]:
         "endpoint": base_url,
         "installed_models": installed_copy,
         "loaded_models": loaded_copy,
-        "memory_budget": _build_memory_budget(loaded_copy),
+        "memory_budget": _build_memory_budget(loaded_copy, live=False),
     }
 
 
@@ -186,7 +198,6 @@ async def test_prompt(model_name: str, prompt: str) -> dict[str, Any]:
             if settings.demo_mode == "false":
                 raise RuntimeError("Errore chiamata Ollama")
 
-    # Demo simulation
     with _mock_lock:
         if not any(m["name"] == model_name for m in _MOCK_LOADED):
             info = next((m for m in _MOCK_INSTALLED if m["name"] == model_name), None)

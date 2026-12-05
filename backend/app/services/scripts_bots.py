@@ -1,7 +1,8 @@
-"""Telegram bots, Python scripts, and automation workload management."""
+"""Telegram bots, Python scripts, and automation workload management (SQLite-backed)."""
 
 from __future__ import annotations
 
+import json
 import platform
 import shlex
 import subprocess
@@ -10,44 +11,45 @@ from pathlib import Path
 from typing import Any
 
 from app.config import PROJECT_ROOT
+from app.db import db, utc_now_iso
 from app.services import docker_service
 from app.services.system_monitor import is_demo_mode
-from app.store import store, utc_now_iso
+from app.store import store
 
 
 def list_workloads() -> list[dict[str, Any]]:
-    return store.read()["workloads"]
+    return store.list_workloads()
 
 
 def create_workload(payload: dict[str, Any]) -> dict[str, Any]:
-    new_item = {
-        "id": f"wl-{uuid.uuid4().hex[:8]}",
-        "name": payload["name"].strip(),
-        "category": payload["category"],
-        "runtime": payload["runtime"],
-        "target": payload["target"].strip(),
-        "schedule": (payload.get("schedule") or "Manuale").strip(),
-        "description": (payload.get("description") or "").strip(),
-        "status": "idle",
-        "last_run": None,
-        "auto_restart": bool(payload.get("auto_restart", False)),
-        "logs": [f"[{utc_now_iso()}] Servizio registrato nella dashboard"],
-    }
-
-    def _mutate(data: dict[str, Any]) -> dict[str, Any]:
-        data["workloads"].append(new_item)
-        return new_item
-
-    return store.update(_mutate)
+    wid = f"wl-{uuid.uuid4().hex[:8]}"
+    now = utc_now_iso()
+    logs = [f"[{now}] Servizio registrato nella dashboard"]
+    with db.connect() as conn:
+        conn.execute(
+            """INSERT INTO workloads (id, name, category, runtime, target, schedule, schedule_cron, description, status, last_run, auto_restart, pid, last_exit_code, env_encrypted, resource_limits_json, logs_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', NULL, ?, NULL, NULL, '', ?, ?)""",
+            (
+                wid,
+                payload["name"].strip(),
+                payload["category"],
+                payload["runtime"],
+                payload["target"].strip(),
+                (payload.get("schedule") or "Manuale").strip(),
+                (payload.get("schedule_cron") or "").strip(),
+                (payload.get("description") or "").strip(),
+                1 if payload.get("auto_restart", False) else 0,
+                json.dumps(payload.get("resource_limits") or {}),
+                json.dumps(logs),
+            ),
+        )
+    return next(w for w in list_workloads() if w["id"] == wid)
 
 
 def delete_workload(workload_id: str) -> bool:
-    def _mutate(data: dict[str, Any]) -> bool:
-        before = len(data["workloads"])
-        data["workloads"] = [w for w in data["workloads"] if w["id"] != workload_id]
-        return len(data["workloads"]) < before
-
-    return store.update(_mutate)
+    with db.connect() as conn:
+        cur = conn.execute("DELETE FROM workloads WHERE id = ?", (workload_id,))
+        return cur.rowcount > 0
 
 
 def _run_live_script(target: str) -> tuple[bool, list[str]]:
@@ -57,9 +59,13 @@ def _run_live_script(target: str) -> tuple[bool, list[str]]:
     script_path = Path(parts[0])
     if not script_path.is_absolute():
         script_path = PROJECT_ROOT / script_path
-    if not script_path.exists():
-        return False, [f"[ERR] Script non trovato: {script_path}"]
-    cmd = ["python3" if platform.system().lower() == "linux" else "python", str(script_path), *parts[1:]]
+    resolved = script_path.resolve()
+    allowed = [PROJECT_ROOT.resolve(), * [r.resolve() for r in __import__("app.config", fromlist=["get_settings"]).get_settings().resolved_file_roots]]
+    if not any(resolved.is_relative_to(root) for root in allowed):
+        return False, [f"[ERR] Percorso script non autorizzato: {script_path}"]
+    if not resolved.exists():
+        return False, [f"[ERR] Script non trovato: {resolved}"]
+    cmd = ["python3" if platform.system().lower() == "linux" else "python", str(resolved), *parts[1:]]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
     lines = [line for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip()]
     if not lines:
@@ -104,7 +110,6 @@ def perform_action(workload_id: str, action: str) -> dict[str, Any]:
         extra_logs.extend([f"[{now}] {line}" for line in out_lines])
         next_status = "idle" if ok else "error"
     else:
-        # Stateful preview / simulated execution
         if action == "stop":
             next_status = "stopped"
             extra_logs.append(f"[{now}] Servizio '{target_item['name']}' fermato.")
@@ -118,21 +123,17 @@ def perform_action(workload_id: str, action: str) -> dict[str, Any]:
             next_status = "idle" if target_item["runtime"] == "script" else "running"
             extra_logs.append(f"[{now}] Esecuzione manuale '{target_item['target']}' completata (exit 0).")
 
-    def _mutate(data: dict[str, Any]) -> dict[str, Any]:
-        for item in data["workloads"]:
-            if item["id"] == workload_id:
-                item["status"] = next_status
-                item["last_run"] = now
-                item["logs"] = (item.get("logs", []) + extra_logs)[-80:]
-                return item
-        raise KeyError(workload_id)
-
-    return store.update(_mutate)
+    updated_logs = (target_item.get("logs", []) + extra_logs)[-80:]
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE workloads SET status = ?, last_run = ?, logs_json = ? WHERE id = ?",
+            (next_status, now, json.dumps(updated_logs), workload_id),
+        )
+    return next(w for w in list_workloads() if w["id"] == workload_id)
 
 
 def get_logs(workload_id: str) -> dict[str, Any]:
-    workloads = list_workloads()
-    item = next((w for w in workloads if w["id"] == workload_id), None)
+    item = next((w for w in list_workloads() if w["id"] == workload_id), None)
     if item is None:
         raise KeyError(f"Workload non trovato: {workload_id}")
     return {"id": item["id"], "name": item["name"], "lines": item.get("logs", [])}

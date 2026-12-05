@@ -1,15 +1,16 @@
-"""Docker container monitoring and lifecycle control (live socket or stateful mock)."""
+"""Docker container monitoring and lifecycle control (live stats + stateful demo)."""
 
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import docker
 from docker.errors import DockerException, NotFound
 
 from app.config import get_settings
-from app.store import utc_now_iso
+from app.db import utc_now_iso
 
 _mock_lock = threading.RLock()
 _MOCK_CONTAINERS: list[dict[str, Any]] = [
@@ -165,7 +166,35 @@ def _format_ports(ports_dict: dict[str, Any] | None) -> list[str]:
     return formatted
 
 
-def list_containers() -> dict[str, Any]:
+def _read_container_stats(container: Any) -> tuple[float | None, float | None]:
+    if container.status != "running":
+        return 0.0, 0.0
+    try:
+        stats = container.stats(stream=False)
+        cpu_stats = stats.get("cpu_stats", {})
+        precpu_stats = stats.get("precpu_stats", {})
+        cpu_delta = (cpu_stats.get("cpu_usage", {}).get("total_usage", 0)) - (
+            precpu_stats.get("cpu_usage", {}).get("total_usage", 0)
+        )
+        system_delta = (cpu_stats.get("system_cpu_usage", 0)) - (
+            precpu_stats.get("system_cpu_usage", 0)
+        )
+        online_cpus = cpu_stats.get("online_cpus") or len(
+            cpu_stats.get("cpu_usage", {}).get("percpu_usage") or [1]
+        )
+        cpu_pct = (
+            round((cpu_delta / system_delta) * online_cpus * 100.0, 2)
+            if system_delta > 0 and cpu_delta >= 0
+            else 0.0
+        )
+        mem_usage = stats.get("memory_stats", {}).get("usage", 0)
+        mem_mb = round(mem_usage / (1024 * 1024), 1)
+        return cpu_pct, mem_mb
+    except Exception:
+        return None, None
+
+
+def list_containers(include_stats: bool = True) -> dict[str, Any]:
     client = _get_docker_client()
     if client is None:
         if get_settings().demo_mode == "false":
@@ -175,13 +204,25 @@ def list_containers() -> dict[str, Any]:
             return {"mode": "demo", "error": None, "containers": items}
 
     try:
+        raw_list = client.containers.list(all=True)
+        stats_map: dict[str, tuple[float | None, float | None]] = {}
+        if include_stats and raw_list:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {c.short_id: pool.submit(_read_container_stats, c) for c in raw_list}
+                for cid, fut in futures.items():
+                    try:
+                        stats_map[cid] = fut.result(timeout=2.5)
+                    except Exception:
+                        stats_map[cid] = (None, None)
+
         containers = []
-        for c in client.containers.list(all=True):
+        for c in raw_list:
             attrs = c.attrs or {}
             state = attrs.get("State", {})
             labels = c.labels or {}
             ports = _format_ports(attrs.get("NetworkSettings", {}).get("Ports"))
             coolify_managed = any(k.startswith("coolify") for k in labels)
+            cpu_pct, mem_mb = stats_map.get(c.short_id, (None, None))
             containers.append(
                 {
                     "id": c.short_id,
@@ -190,8 +231,8 @@ def list_containers() -> dict[str, Any]:
                     "status": c.status,
                     "state_text": state.get("Status", c.status),
                     "ports": ports,
-                    "cpu_percent": None,
-                    "mem_mb": None,
+                    "cpu_percent": cpu_pct,
+                    "mem_mb": mem_mb,
                     "coolify_managed": coolify_managed,
                 }
             )

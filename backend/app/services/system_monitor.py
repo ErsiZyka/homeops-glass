@@ -13,7 +13,8 @@ from typing import Any
 import psutil
 
 from app.config import get_settings
-from app.store import store, utc_now_iso
+from app.db import utc_now_iso
+from app.store import store
 
 _net_lock = threading.Lock()
 _prev_net: tuple[float, int, int] | None = None
@@ -55,18 +56,32 @@ def _read_int_file(path: Path) -> int | None:
         return None
 
 
+def _read_linux_cpu_model() -> str:
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        try:
+            for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.lower().startswith("model name"):
+                    _, val = line.split(":", 1)
+                    if val.strip():
+                        return val.strip()
+        except OSError:
+            pass
+    return platform.processor() or "x86_64 CPU"
+
+
 def _read_amd_igpu_sysfs() -> dict[str, Any]:
     """Read AMD Radeon 760M sysfs metrics when running on Linux."""
     drm_root = Path("/sys/class/drm")
     if not drm_root.exists():
-        return {"load_percent": 0.0, "vram_used_mb": 0, "vram_total_mb": 2048, "temp_c": None}
+        return {"load_percent": 0.0, "vram_used_mb": 0, "vram_total_mb": 0, "temp_c": None}
 
     for card_dir in sorted(drm_root.glob("card*/device")):
         busy = _read_int_file(card_dir / "gpu_busy_percent")
         if busy is None:
             continue
         vram_used = _read_int_file(card_dir / "mem_info_vram_used") or 0
-        vram_total = _read_int_file(card_dir / "mem_info_vram_total") or (2048 * 1024 * 1024)
+        vram_total = _read_int_file(card_dir / "mem_info_vram_total") or 0
         temp_c: float | None = None
         for hwmon_temp in card_dir.glob("hwmon/hwmon*/temp1_input"):
             raw = _read_int_file(hwmon_temp)
@@ -79,7 +94,7 @@ def _read_amd_igpu_sysfs() -> dict[str, Any]:
             "vram_total_mb": round(vram_total / (1024 * 1024)),
             "temp_c": temp_c,
         }
-    return {"load_percent": 0.0, "vram_used_mb": 0, "vram_total_mb": 2048, "temp_c": None}
+    return {"load_percent": 0.0, "vram_used_mb": 0, "vram_total_mb": 0, "temp_c": None}
 
 
 def _read_linux_cpu_temp() -> float | None:
@@ -211,7 +226,7 @@ def _live_snapshot() -> dict[str, Any]:
     per_thread = [round(v, 1) for v in psutil.cpu_percent(interval=None, percpu=True)]
     cpu_total = round(sum(per_thread) / len(per_thread), 1) if per_thread else round(psutil.cpu_percent(), 1)
     freq = psutil.cpu_freq()
-    freq_ghz = round(freq.current / 1000.0, 2) if freq and freq.current else 4.3
+    freq_ghz = round(freq.current / 1000.0, 2) if freq and freq.current else 0.0
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage("/")
     rx_kbps, tx_kbps, total_rx_gb, total_tx_gb = _compute_net_rates()
@@ -232,10 +247,10 @@ def _live_snapshot() -> dict[str, Any]:
         "kernel": platform.version()[:48],
         "uptime_seconds": uptime_seconds,
         "cpu": {
-            "model": "AMD Ryzen 5 7640HS",
-            "arch": "Zen 4 (4 nm)",
-            "cores": psutil.cpu_count(logical=False) or 6,
-            "threads": psutil.cpu_count(logical=True) or 12,
+            "model": _read_linux_cpu_model(),
+            "arch": platform.machine() or "x86_64",
+            "cores": psutil.cpu_count(logical=False) or 1,
+            "threads": psutil.cpu_count(logical=True) or 1,
             "usage_percent": cpu_total,
             "per_thread": per_thread,
             "freq_ghz": freq_ghz,
@@ -302,7 +317,6 @@ def get_telemetry_history() -> list[dict[str, Any]]:
 
 
 def get_hardware_specs() -> dict[str, Any]:
-    data = store.read()
     return {
         "specs": MI9_SPEC_ROWS,
         "intended_uses": [
@@ -314,17 +328,9 @@ def get_hardware_specs() -> dict[str, Any]:
             "Database e backup",
             "Esecuzione di piccoli modelli AI locali",
         ],
-        "checklist": data["hardware_checklist"],
+        "checklist": store.list_checklist(),
     }
 
 
 def update_checklist_item(item_id: str, verified: bool, notes: str) -> dict[str, Any] | None:
-    def _mutate(data: dict[str, Any]) -> dict[str, Any] | None:
-        for item in data["hardware_checklist"]:
-            if item["id"] == item_id:
-                item["verified"] = verified
-                item["notes"] = notes.strip()
-                return item
-        return None
-
-    return store.update(_mutate)
+    return store.update_checklist(item_id, verified, notes)

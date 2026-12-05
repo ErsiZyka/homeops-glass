@@ -1,13 +1,15 @@
-"""Agent auto-registration and managed projects directory."""
+"""Agent auto-registration and managed projects registry backed by SQLite."""
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from typing import Any
 
 from app.config import get_settings
-from app.store import store, utc_now_iso
+from app.db import db, utc_now_iso
+from app.store import store
 
 
 def _slugify(value: str) -> str:
@@ -16,7 +18,7 @@ def _slugify(value: str) -> str:
 
 
 def list_projects() -> list[dict[str, Any]]:
-    return store.read().get("projects", [])
+    return store.list_projects()
 
 
 def register_project(payload: dict[str, Any]) -> dict[str, Any]:
@@ -33,102 +35,127 @@ def register_project(payload: dict[str, Any]) -> dict[str, Any]:
     description = (payload.get("description") or "").strip()
     deployed_by = (payload.get("deployed_by") or "agent").strip()
     schedule = (payload.get("schedule") or "Sempre attivo (24/7)").strip()
+    version = (payload.get("version") or "v1").strip()
+    ports = payload.get("ports") or []
+    health_url = (payload.get("health_url") or "").strip()
+    resource_limits = payload.get("resource_limits") or {}
     now = utc_now_iso()
 
-    def _mutate(data: dict[str, Any]) -> dict[str, Any]:
-        projects = data.setdefault("projects", [])
-        existing = next((p for p in projects if p["slug"] == slug), None)
+    existing = store.get_project_by_slug(slug)
+    with db.connect() as conn:
         if existing is None:
-            record = {
-                "id": f"proj-{uuid.uuid4().hex[:8]}",
-                "name": name,
-                "slug": slug,
-                "type": proj_type,
-                "runtime": runtime,
-                "path": path,
-                "url": url,
-                "coolify_uuid": coolify_uuid,
-                "docker_container": container,
-                "status": status,
-                "deployed_by": deployed_by,
-                "updated_at": now,
-                "description": description,
-            }
-            projects.insert(0, record)
-        else:
-            existing.update(
-                {
-                    "name": name,
-                    "type": proj_type,
-                    "runtime": runtime,
-                    "path": path,
-                    "url": url or existing.get("url", ""),
-                    "coolify_uuid": coolify_uuid or existing.get("coolify_uuid", ""),
-                    "docker_container": container or existing.get("docker_container", ""),
-                    "status": status,
-                    "deployed_by": deployed_by,
-                    "updated_at": now,
-                    "description": description or existing.get("description", ""),
-                }
+            pid = f"proj-{uuid.uuid4().hex[:8]}"
+            history = [{"version": version, "timestamp": now, "deployed_by": deployed_by}]
+            conn.execute(
+                """INSERT INTO projects (id, name, slug, type, runtime, path, url, coolify_uuid, docker_container, status, deployed_by, version, previous_version, release_history_json, env_encrypted, ports_json, health_url, resource_limits_json, last_health_at, created_at, updated_at, description)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    pid,
+                    name,
+                    slug,
+                    proj_type,
+                    runtime,
+                    path,
+                    url,
+                    coolify_uuid,
+                    container,
+                    status,
+                    deployed_by,
+                    version,
+                    json.dumps(history),
+                    json.dumps(ports),
+                    health_url,
+                    json.dumps(resource_limits),
+                    now,
+                    now,
+                    now,
+                    description,
+                ),
             )
-            record = existing
+        else:
+            prev_ver = existing["version"] if existing["version"] != version else existing["previous_version"]
+            history = list(existing.get("release_history", []))
+            history.insert(0, {"version": version, "timestamp": now, "deployed_by": deployed_by})
+            conn.execute(
+                """UPDATE projects SET
+                     name=?, type=?, runtime=?, path=?, url=?, coolify_uuid=?, docker_container=?,
+                     status=?, deployed_by=?, version=?, previous_version=?, release_history_json=?,
+                     ports_json=?, health_url=?, resource_limits_json=?, last_health_at=?, updated_at=?, description=?
+                   WHERE slug=?""",
+                (
+                    name,
+                    proj_type,
+                    runtime,
+                    path,
+                    url or existing["url"],
+                    coolify_uuid or existing["coolify_uuid"],
+                    container or existing["docker_container"],
+                    status,
+                    deployed_by,
+                    version,
+                    prev_ver,
+                    json.dumps(history[:15]),
+                    json.dumps(ports or existing["ports"]),
+                    health_url or existing["health_url"],
+                    json.dumps(resource_limits or existing["resource_limits"]),
+                    now,
+                    now,
+                    description or existing["description"],
+                    slug,
+                ),
+            )
 
-        # Auto-create Quick Link if public URL provided
         if url:
-            links = data.setdefault("quick_links", [])
-            if not any(l["url"] == url for l in links):
+            has_link = conn.execute("SELECT 1 FROM quick_links WHERE url = ?", (url,)).fetchone()
+            if not has_link:
                 category = "Coolify" if runtime == "coolify" else ("API" if proj_type == "api" else "Siti Web")
-                links.append(
-                    {
-                        "id": f"link-{uuid.uuid4().hex[:8]}",
-                        "name": name,
-                        "url": url,
-                        "category": category,
-                        "description": description or f"Progetto {slug} registrato automaticamente",
-                    }
+                conn.execute(
+                    "INSERT INTO quick_links (id, name, url, category, description) VALUES (?, ?, ?, ?, ?)",
+                    (f"link-{uuid.uuid4().hex[:8]}", name, url, category, description or f"Progetto {slug}"),
                 )
 
-        # Auto-register Workload if bot/script/automation
         if proj_type in {"telegram_bot", "python_script", "automation"}:
-            workloads = data.setdefault("workloads", [])
             wl_id = f"wl-{slug}"
             target = container or (payload.get("command") or path)
             wl_runtime = "docker" if runtime in {"docker", "coolify"} else ("systemd" if runtime == "systemd" else "script")
-            existing_wl = next((w for w in workloads if w["id"] == wl_id or w["target"] == target), None)
+            existing_wl = conn.execute(
+                "SELECT id, logs_json FROM workloads WHERE id = ? OR target = ?",
+                (wl_id, target),
+            ).fetchone()
             if existing_wl is None:
-                workloads.append(
-                    {
-                        "id": wl_id,
-                        "name": name,
-                        "category": proj_type,
-                        "runtime": wl_runtime,
-                        "target": target,
-                        "schedule": schedule,
-                        "description": description or f"Registrato da {deployed_by}",
-                        "status": "idle" if wl_runtime == "script" else status,
-                        "last_run": now,
-                        "auto_restart": wl_runtime != "script",
-                        "logs": [f"[{now}] Registrato automaticamente via MI9 Agent API ({path})"],
-                    }
+                conn.execute(
+                    """INSERT INTO workloads (id, name, category, runtime, target, schedule, schedule_cron, description, status, last_run, auto_restart, pid, last_exit_code, env_encrypted, resource_limits_json, logs_json)
+                       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, NULL, NULL, '', ?, ?)""",
+                    (
+                        wl_id,
+                        name,
+                        proj_type,
+                        wl_runtime,
+                        target,
+                        schedule,
+                        description or f"Registrato da {deployed_by}",
+                        "idle" if wl_runtime == "script" else status,
+                        now,
+                        1 if wl_runtime != "script" else 0,
+                        json.dumps(resource_limits),
+                        json.dumps([f"[{now}] Registrato automaticamente via MI9 Agent API ({path})"]),
+                    ),
                 )
             else:
-                existing_wl["status"] = status
-                existing_wl["last_run"] = now
-                existing_wl["logs"] = (existing_wl.get("logs", []) + [f"[{now}] Aggiornato deploy da {deployed_by}"])[-80:]
+                logs = json.loads(existing_wl["logs_json"] or "[]")
+                logs = (logs + [f"[{now}] Aggiornato deploy da {deployed_by} ({version})"])[-80:]
+                conn.execute(
+                    "UPDATE workloads SET status = ?, last_run = ?, logs_json = ? WHERE id = ?",
+                    (status, now, json.dumps(logs), existing_wl["id"]),
+                )
 
-        return record
-
-    return store.update(_mutate)
+    return store.get_project_by_slug(slug) or {}
 
 
 def delete_project(project_id: str) -> bool:
-    def _mutate(data: dict[str, Any]) -> bool:
-        projects = data.get("projects", [])
-        before = len(projects)
-        data["projects"] = [p for p in projects if p["id"] != project_id]
-        return len(data["projects"]) < before
-
-    return store.update(_mutate)
+    with db.connect() as conn:
+        cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        return cur.rowcount > 0
 
 
 def get_agent_kit_info(base_url: str) -> dict[str, Any]:
@@ -146,9 +173,9 @@ def get_agent_kit_info(base_url: str) -> dict[str, Any]:
     }
     agent_prompt = (
         f"Trasferisci questo progetto sul mio server Ubuntu MI9 in {settings.projects_dir}/<slug>. "
-        f"Usa AGENT_DEPLOY_GUIDE.md: crea o aggiorna mi9.project.json, avvia il servizio tramite Coolify / Docker Compose / systemd, "
-        f"e poi registralo sulla dashboard MI9 Control con POST {clean_base}/api/agent/register "
-        f"usando l'header X-MI9-Key configurato nel .env del server."
+        f"Usa AGENTS.md o il server MCP mi9: analizza dipendenze, carica i file, configura .env in sicurezza, "
+        f"avvia con Coolify / Docker / servizio persistente, verifica healthcheck e registra il progetto su "
+        f"{clean_base}/api/agent/register con il token X-MI9-Key."
     )
     return {
         "projects_dir": settings.projects_dir,

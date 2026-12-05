@@ -1,4 +1,4 @@
-"""Coolify REST API v1 integration with stateful preview fallback."""
+"""Coolify REST API v1 integration (explicit errors on live failure, demo only when unconfigured/demo)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
-from app.store import utc_now_iso
+from app.db import utc_now_iso
 
 _mock_lock = threading.RLock()
 _MOCK_COOLIFY_RESOURCES: list[dict[str, Any]] = [
@@ -90,7 +90,7 @@ def _normalize_service(raw: dict[str, Any]) -> dict[str, Any]:
         "name": raw.get("name", "unnamed"),
         "kind": "service",
         "fqdn": raw.get("fqdn") or "",
-        "git_repository": raw.get("docker_compose_raw", "") and "docker-compose" or "service",
+        "git_repository": "docker-compose" if raw.get("docker_compose_raw") else "service",
         "git_branch": "managed",
         "status": raw.get("status") or "unknown",
         "build_pack": "docker-compose",
@@ -106,33 +106,50 @@ async def get_coolify_overview() -> dict[str, Any]:
     if settings.demo_mode != "true" and token:
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
+            async with httpx.AsyncClient(timeout=5.0) as client:
                 apps_resp = await client.get(f"{base_url}/api/v1/applications", headers=headers)
                 svcs_resp = await client.get(f"{base_url}/api/v1/services", headers=headers)
-                if apps_resp.status_code == 200:
-                    apps = [_normalize_app(a) for a in (apps_resp.json() or [])]
-                    svcs = (
-                        [_normalize_service(s) for s in (svcs_resp.json() or [])]
-                        if svcs_resp.status_code == 200
-                        else []
-                    )
+                if apps_resp.status_code != 200:
                     return {
                         "mode": "live",
-                        "connected": True,
+                        "connected": False,
                         "endpoint": base_url,
                         "token_configured": True,
-                        "resources": apps + svcs,
+                        "error": f"Coolify API HTTP {apps_resp.status_code}",
+                        "resources": [],
                     }
-        except Exception as exc:
-            if settings.demo_mode == "false":
+                apps = [_normalize_app(a) for a in (apps_resp.json() or [])]
+                svcs = (
+                    [_normalize_service(s) for s in (svcs_resp.json() or [])]
+                    if svcs_resp.status_code == 200
+                    else []
+                )
                 return {
                     "mode": "live",
-                    "connected": False,
+                    "connected": True,
                     "endpoint": base_url,
                     "token_configured": True,
-                    "error": str(exc),
-                    "resources": [],
+                    "resources": apps + svcs,
                 }
+        except httpx.HTTPError as exc:
+            return {
+                "mode": "live",
+                "connected": False,
+                "endpoint": base_url,
+                "token_configured": True,
+                "error": f"Errore connessione Coolify: {exc}",
+                "resources": [],
+            }
+
+    if settings.demo_mode == "false":
+        return {
+            "mode": "live",
+            "connected": False,
+            "endpoint": base_url,
+            "token_configured": False,
+            "error": "COOLIFY_API_TOKEN non configurato in .env",
+            "resources": [],
+        }
 
     with _mock_lock:
         items = [dict(r) for r in _MOCK_COOLIFY_RESOURCES]
@@ -156,21 +173,28 @@ async def resource_action(uuid: str, action: str, kind: str = "application") -> 
     if settings.demo_mode != "true" and token:
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         segment = "services" if kind == "service" else "applications"
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            if action == "deploy":
-                resp = await client.get(
-                    f"{base_url}/api/v1/deploy",
-                    params={"uuid": uuid, "force": "true"},
-                    headers=headers,
-                )
-            else:
-                resp = await client.post(
-                    f"{base_url}/api/v1/{segment}/{uuid}/{action}",
-                    headers=headers,
-                )
-            if resp.status_code in {200, 201, 202}:
-                return {"ok": True, "mode": "live", "uuid": uuid, "action": action}
-            raise RuntimeError(f"Coolify API HTTP {resp.status_code}: {resp.text[:200]}")
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                if action == "deploy":
+                    resp = await client.get(
+                        f"{base_url}/api/v1/deploy",
+                        params={"uuid": uuid, "force": "true"},
+                        headers=headers,
+                    )
+                else:
+                    resp = await client.post(
+                        f"{base_url}/api/v1/{segment}/{uuid}/{action}",
+                        headers=headers,
+                    )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Errore di rete verso Coolify: {exc}") from exc
+
+        if resp.status_code in {200, 201, 202}:
+            return {"ok": True, "mode": "live", "uuid": uuid, "action": action}
+        raise RuntimeError(f"Coolify API HTTP {resp.status_code}: {resp.text[:200]}")
+
+    if settings.demo_mode == "false":
+        raise RuntimeError("COOLIFY_API_TOKEN non configurato in modalità live")
 
     with _mock_lock:
         for res in _MOCK_COOLIFY_RESOURCES:

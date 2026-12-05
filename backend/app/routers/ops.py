@@ -1,11 +1,13 @@
-"""Databases, backups, SSD breakdown, and Quick Links routes."""
+"""Databases, backups, restore, and Quick Links routes."""
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.auth import get_current_user
+from app.db import db
+from app.security import require_destructive_confirm
 from app.services import backups_db
 
 router = APIRouter(prefix="/api/ops", tags=["ops"])
@@ -18,6 +20,10 @@ class CreateLinkRequest(BaseModel):
     description: str = ""
 
 
+class RestoreBackupRequest(BaseModel):
+    artifact_path: str | None = None
+
+
 @router.get("/overview")
 def ops_overview(_: str = Depends(get_current_user)) -> dict[str, Any]:
     return backups_db.get_ops_overview()
@@ -26,27 +32,54 @@ def ops_overview(_: str = Depends(get_current_user)) -> dict[str, Any]:
 @router.post("/backups/{job_id}/run")
 def run_backup(
     job_id: str,
-    _: str = Depends(get_current_user),
+    request: Request,
+    user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
     try:
-        return {"backup": backups_db.run_backup(job_id)}
+        res = backups_db.run_backup(job_id)
+        db.record_audit(user, "admin", "backup_run", job_id, res.get("last_status", "ok"), request.client.host if request.client else "")
+        return {"backup": res}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/backups/{job_id}/restore", dependencies=[Depends(require_destructive_confirm)])
+def restore_backup(
+    job_id: str,
+    request: Request,
+    payload: RestoreBackupRequest | None = None,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        res = backups_db.restore_backup(job_id, payload.artifact_path if payload else None)
+        db.record_audit(user, "admin", "backup_restore", job_id, "ok", request.client.host if request.client else "")
+        return res
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @router.post("/links")
 def create_link(
     payload: CreateLinkRequest,
-    _: str = Depends(get_current_user),
+    request: Request,
+    user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    return {"link": backups_db.add_quick_link(payload.model_dump())}
+    link = backups_db.add_quick_link(payload.model_dump())
+    db.record_audit(user, "admin", "quick_link_create", link["id"], "ok", request.client.host if request.client else "")
+    return {"link": link}
 
 
 @router.delete("/links/{link_id}")
 def delete_link(
     link_id: str,
-    _: str = Depends(get_current_user),
+    request: Request,
+    user: str = Depends(get_current_user),
 ) -> dict[str, bool]:
     if not backups_db.delete_quick_link(link_id):
         raise HTTPException(status_code=404, detail="Link non trovato")
+    db.record_audit(user, "admin", "quick_link_delete", link_id, "ok", request.client.host if request.client else "")
     return {"deleted": True}

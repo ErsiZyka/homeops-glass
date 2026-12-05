@@ -25,20 +25,35 @@ class Settings(BaseSettings):
 
     admin_username: str = "admin"
     admin_password: str = "changeme-mi9"
+    admin_password_hash: str = ""
     secret_key: str = "change-this-to-a-long-random-string-at-least-32-chars"
     demo_mode: Literal["auto", "true", "false"] = "auto"
+
     ollama_url: str = "http://host.docker.internal:11434"
     coolify_url: str = "http://host.docker.internal:8000"
     coolify_api_token: str = ""
+
     agent_api_key: str = "changeme-agent-key"
     projects_dir: str = "/srv/projects"
+    allowed_file_roots: str = ""
+
     terminal_enabled: bool = True
     terminal_shell: str = "/bin/bash"
+    ssh_host: str = ""
+    ssh_port: int = 22
+    ssh_user: str = ""
+    ssh_key_path: str = ""
+    ssh_known_hosts: str = ""
+
+    alert_telegram_bot_token: str = ""
+    alert_telegram_chat_id: str = ""
+
     data_dir: str = str(PROJECT_ROOT / "data")
     server_name: str = "MI9-Ubuntu"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     static_dir: str = ""
     cookie_secure: bool = False
+    dashboard_port: int = 8088
 
     model_config = SettingsConfigDict(
         env_file=_resolve_env_file(),
@@ -48,9 +63,27 @@ class Settings(BaseSettings):
 
     @property
     def is_default_password(self) -> bool:
-        return self.admin_password == "changeme-mi9" or self.secret_key.startswith(
-            "change-this-"
-        )
+        has_hash = bool(self.admin_password_hash.strip())
+        default_pw = (not has_hash) and self.admin_password == "changeme-mi9"
+        default_secret = self.secret_key.startswith("change-this-") or len(self.secret_key) < 24
+        default_agent = self.agent_api_key == "changeme-agent-key"
+        return default_pw or default_secret or default_agent
+
+    def validate_production_security(self) -> None:
+        """Fail closed when DEMO_MODE=false and insecure default secrets remain."""
+        if self.demo_mode != "false":
+            return
+        problems: list[str] = []
+        if not self.admin_password_hash.strip() and self.admin_password == "changeme-mi9":
+            problems.append("ADMIN_PASSWORD / ADMIN_PASSWORD_HASH usa ancora il valore predefinito")
+        if self.secret_key.startswith("change-this-") or len(self.secret_key) < 24:
+            problems.append("SECRET_KEY non valido o predefinito (minimo 24 caratteri casuali)")
+        if self.agent_api_key == "changeme-agent-key":
+            problems.append("AGENT_API_KEY usa ancora il valore predefinito")
+        if problems:
+            raise RuntimeError(
+                "Avvio bloccato in modalità produzione (DEMO_MODE=false): " + "; ".join(problems)
+            )
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -63,6 +96,34 @@ class Settings(BaseSettings):
             path = PROJECT_ROOT / path
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def resolved_projects_dir(self) -> Path:
+        p = Path(self.projects_dir)
+        if not p.is_absolute():
+            p = PROJECT_ROOT / p
+        return p
+
+    @property
+    def resolved_file_roots(self) -> list[Path]:
+        if self.allowed_file_roots.strip():
+            roots = []
+            for raw in self.allowed_file_roots.split(","):
+                item = raw.strip()
+                if item:
+                    p = Path(item)
+                    if not p.is_absolute():
+                        p = PROJECT_ROOT / p
+                    roots.append(p.resolve())
+            return roots
+        backups_dir = (self.resolved_data_dir / "backups").resolve()
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        proj = self.resolved_projects_dir
+        try:
+            proj.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return [proj.resolve(), backups_dir]
 
 
 @lru_cache

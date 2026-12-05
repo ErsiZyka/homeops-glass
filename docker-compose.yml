@@ -1,0 +1,18 @@
+services:
+  mi9-dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mi9-dashboard
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /sys:/sys:ro
+      - ./data:/app/data
+      - /srv/projects:/srv/projects
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -1,0 +1,268 @@
+import React, { useState } from "react";
+import { Database, Play, Globe, ExternalLink, Trash2, Plus, X } from "lucide-react";
+import { GlassOrbIcon, StatusPill } from "../components/GlassPrimitives";
+import type { OpsOverview } from "../types";
+
+export function StorageOpsPage({
+  ops,
+  onRunBackup,
+  onAddLink,
+  onDeleteLink,
+}: {
+  ops: OpsOverview | null;
+  onRunBackup: (jobId: string) => Promise<void>;
+  onAddLink: (payload: {
+    name: string;
+    url: string;
+    category: string;
+    description: string;
+  }) => Promise<void>;
+  onDeleteLink: (id: string) => Promise<void>;
+}) {
+  const [linkModal, setLinkModal] = useState(false);
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("http://");
+  const [category, setCategory] = useState("Siti Web");
+  const [description, setDescription] = useState("");
+
+  if (!ops) {
+    return (
+      <div className="glass-panel rounded-[22px] p-8 text-center text-xs text-zinc-400">
+        Caricamento stato database e backup...
+      </div>
+    );
+  }
+
+  async function submitLink(e: React.FormEvent) {
+    e.preventDefault();
+    await onAddLink({ name, url, category, description });
+    setLinkModal(false);
+    setName("");
+    setUrl("http://");
+    setDescription("");
+  }
+
+  const segmentColor: Record<string, string> = {
+    blue: "#38bdf8",
+    violet: "#c084fc",
+    emerald: "#34d399",
+    zinc: "#71717a",
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Database Health Cards */}
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {ops.databases.map((db) => (
+          <div
+            key={db.name}
+            className="glass-panel glass-panel-interactive rounded-[22px] p-4 flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <GlassOrbIcon accent={db.status === "online" ? "#818cf8" : "#f87171"}>
+                <Database className="w-4 h-4" />
+              </GlassOrbIcon>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold tracking-tight truncate">{db.name}</div>
+                <div className="text-xs text-zinc-400 font-mono tabular-nums mt-0.5">
+                  {db.port ? `:${db.port} · ` : ""}
+                  {db.size_label}
+                  {db.latency_ms !== null ? ` · ${db.latency_ms} ms` : ""}
+                </div>
+              </div>
+            </div>
+            <StatusPill status={db.status} />
+          </div>
+        ))}
+      </section>
+
+      {/* SSD 256 GB Breakdown */}
+      <section className="glass-panel rounded-[22px] p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold tracking-tight">
+            Ripartizione SSD {ops.ssd_breakdown.total_gb.toFixed(0)} GB
+          </h2>
+          <span className="text-xs font-mono tabular-nums text-zinc-400">
+            {ops.ssd_breakdown.used_gb} GB usati · {ops.ssd_breakdown.free_gb} GB liberi
+          </span>
+        </div>
+        <div className="w-full h-3.5 rounded-full glass-inner overflow-hidden flex p-0.5 gap-0.5">
+          {ops.ssd_breakdown.segments.map((seg) => (
+            <div
+              key={seg.label}
+              className="h-full first:rounded-l-full last:rounded-r-full"
+              style={{
+                width: `${((seg.gb / ops.ssd_breakdown.total_gb) * 100).toFixed(1)}%`,
+                backgroundColor: segmentColor[seg.color] || "#38bdf8",
+              }}
+              title={`${seg.label}: ${seg.gb} GB`}
+            />
+          ))}
+        </div>
+        <div className="flex flex-wrap gap-4 text-xs text-zinc-400 font-mono tabular-nums">
+          {ops.ssd_breakdown.segments.map((seg) => (
+            <span key={seg.label} className="inline-flex items-center gap-1.5">
+              <span
+                className="w-2 h-2 rounded-full"
+                style={{ backgroundColor: segmentColor[seg.color] || "#38bdf8" }}
+              />
+              {seg.label}: {seg.gb} GB
+            </span>
+          ))}
+        </div>
+      </section>
+
+      {/* Backup Jobs Table */}
+      <section className="glass-panel rounded-[22px] overflow-x-auto">
+        <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between">
+          <h2 className="text-sm font-semibold tracking-tight">Job di Backup</h2>
+          <span className="text-xs text-zinc-400">Rotazione automatica</span>
+        </div>
+        <table className="w-full text-left border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-white/10 text-zinc-400">
+              <th className="py-3 px-5 font-medium">Job</th>
+              <th className="py-3 px-4 font-medium">Pianificazione</th>
+              <th className="py-3 px-4 font-medium">Ultimo Run</th>
+              <th className="py-3 px-5 font-medium text-right">Azione</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-white/10">
+            {ops.backups.map((b) => (
+              <tr key={b.id}>
+                <td className="py-3.5 px-5">
+                  <div className="font-medium">{b.name}</div>
+                  <div className="text-xs text-zinc-400">{b.database_type}</div>
+                </td>
+                <td className="py-3.5 px-4 text-zinc-400">{b.schedule}</td>
+                <td className="py-3.5 px-4 font-mono tabular-nums">
+                  {b.last_run.slice(0, 19).replace("T", " ")} · {b.last_size_mb} MB
+                </td>
+                <td className="py-3.5 px-5 text-right">
+                  <button
+                    onClick={() => onRunBackup(b.id)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full glass-pill"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>Esegui Backup</span>
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      {/* Quick Links */}
+      <section className="glass-panel rounded-[22px] p-5 space-y-3.5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold tracking-tight">
+            Quick Links (Coolify, Siti Web, API)
+          </h2>
+          <button
+            onClick={() => setLinkModal(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full glass-pill text-xs"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Aggiungi Link</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {ops.quick_links.map((l) => (
+            <div
+              key={l.id}
+              className="p-3.5 rounded-2xl glass-inner flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <GlassOrbIcon accent="#38bdf8">
+                  <Globe className="w-4 h-4" />
+                </GlassOrbIcon>
+                <div className="min-w-0">
+                  <div className="text-xs font-medium truncate">{l.name}</div>
+                  <div className="text-xs text-zinc-400 font-mono truncate">{l.url}</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <a
+                  href={l.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="p-1.5 rounded-full glass-pill text-zinc-300"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <button
+                  onClick={() => onDeleteLink(l.id)}
+                  className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {linkModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-md"
+            onClick={() => setLinkModal(false)}
+          />
+          <form
+            onSubmit={submitLink}
+            className="relative z-10 w-full max-w-sm rounded-[26px] glass-modal p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Nuovo Quick Link</h3>
+              <button
+                type="button"
+                onClick={() => setLinkModal(false)}
+                className="p-1.5 rounded-full glass-pill"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <input
+                required
+                placeholder="Nome (es. Grafana MI9)"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
+              />
+              <input
+                required
+                placeholder="URL (https://...)"
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
+              />
+              <select
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
+              >
+                <option value="Coolify" className="bg-zinc-900">Coolify</option>
+                <option value="Siti Web" className="bg-zinc-900">Siti Web</option>
+                <option value="API" className="bg-zinc-900">API</option>
+                <option value="Database" className="bg-zinc-900">Database</option>
+                <option value="Altro" className="bg-zinc-900">Altro</option>
+              </select>
+              <input
+                placeholder="Descrizione opzionale"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
+              />
+            </div>
+            <button type="submit" className="w-full py-2.5 rounded-full glass-cta text-xs font-medium">
+              Aggiungi Link
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,69 @@
+"""Telegram bots, Python scripts, and automation routes."""
+
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from app.auth import get_current_user
+from app.services import scripts_bots
+
+router = APIRouter(prefix="/api/workloads", tags=["workloads"])
+
+
+class CreateWorkloadRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    category: Literal["telegram_bot", "python_script", "automation"] = "python_script"
+    runtime: Literal["docker", "systemd", "script"] = "script"
+    target: str = Field(min_length=1, max_length=240)
+    schedule: str = "Manuale"
+    description: str = ""
+    auto_restart: bool = False
+
+
+@router.get("")
+def get_workloads(_: str = Depends(get_current_user)) -> dict[str, Any]:
+    return {"workloads": scripts_bots.list_workloads()}
+
+
+@router.post("")
+def create_workload(
+    payload: CreateWorkloadRequest,
+    _: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    return {"workload": scripts_bots.create_workload(payload.model_dump())}
+
+
+@router.delete("/{workload_id}")
+def delete_workload(
+    workload_id: str,
+    _: str = Depends(get_current_user),
+) -> dict[str, bool]:
+    if not scripts_bots.delete_workload(workload_id):
+        raise HTTPException(status_code=404, detail="Servizio non trovato")
+    return {"deleted": True}
+
+
+@router.post("/{workload_id}/{action}")
+def control_workload(
+    workload_id: str,
+    action: str,
+    _: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        return {"workload": scripts_bots.perform_action(workload_id, action)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/{workload_id}/logs")
+def workload_logs(
+    workload_id: str,
+    _: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        return scripts_bots.get_logs(workload_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

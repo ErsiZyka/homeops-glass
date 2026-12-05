@@ -1,0 +1,14 @@
+{
+  "name": "Mio Nuovo Servizio",
+  "slug": "mio-servizio",
+  "type": "web",
+  "runtime": "docker",
+  "path": "/srv/projects/mio-servizio",
+  "url": "https://mio-servizio.mi9.local",
+  "docker_container": "mio-servizio",
+  "coolify_uuid": "",
+  "command": "",
+  "schedule": "Sempre attivo (24/7)",
+  "deployed_by": "agent",
+  "description": "Descrizione breve del progetto deployato sul Mini PC MI9"
+}

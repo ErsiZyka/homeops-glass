@@ -1,0 +1,26 @@
+{
+  "agent_name": "MI9 Autonomous Deployer (PI Code Agent / DeepSeek Harness)",
+  "mcp_server": {
+    "name": "mi9-control",
+    "transport": "stdio",
+    "command": "python3",
+    "args": [
+      "/percorso/assoluto/dashboard-server/mcp_server/mi9_mcp_server.py"
+    ],
+    "env": {
+      "MI9_URL": "http://IP-DEL-TUO-MI9:8088",
+      "MI9_API_KEY": "SOSTITUISCI_CON_TOKEN_SCOPED_MI9"
+    }
+  },
+  "recommended_scopes": [
+    "server:read",
+    "projects:read",
+    "projects:deploy",
+    "projects:rollback",
+    "env:write",
+    "files:write",
+    "logs:read",
+    "coolify:read",
+    "coolify:deploy"
+  ]
+}

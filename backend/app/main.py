@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from app.auth import get_current_user
 from app.config import PROJECT_ROOT, get_settings
 from app.routers import (
+    agent,
     ai,
     alerts,
     auth,
@@ -23,6 +24,7 @@ from app.routers import (
     platform,
     processes,
     projects,
+    security,
     system,
     terminal,
     workloads,
@@ -97,6 +99,8 @@ app.include_router(files.router)
 app.include_router(processes.router)
 app.include_router(alerts.router)
 app.include_router(platform.router)
+app.include_router(agent.router)
+app.include_router(security.router)
 
 
 def _resolve_static_dir() -> Path | None:

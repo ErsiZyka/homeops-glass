@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "mi9-control": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/percorso/assoluto/dashboard-server/mcp_server/mi9_mcp_server.py"
+      ],
+      "environment": {
+        "MI9_URL": "http://IP-DEL-TUO-MI9:8088",
+        "MI9_API_KEY": "SOSTITUISCI_CON_TOKEN_SCOPED_MI9"
+      },
+      "enabled": true
+    }
+  }
+}

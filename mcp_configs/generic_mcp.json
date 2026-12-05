@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "mi9-control": {
+      "command": "python3",
+      "args": [
+        "/percorso/assoluto/dashboard-server/mcp_server/mi9_mcp_server.py"
+      ],
+      "env": {
+        "MI9_URL": "http://IP-DEL-TUO-MI9:8088",
+        "MI9_API_KEY": "SOSTITUISCI_CON_TOKEN_SCOPED_MI9"
+      }
+    }
+  }
+}

@@ -14,17 +14,20 @@ from app.auth import get_current_user
 from app.config import PROJECT_ROOT, get_settings
 from app.routers import (
     ai,
+    alerts,
     auth,
     coolify,
     docker,
     files,
     ops,
+    platform,
     processes,
     projects,
     system,
     terminal,
     workloads,
 )
+from app.services import orchestrator
 from app.services.system_monitor import is_demo_mode
 
 settings = get_settings()
@@ -33,7 +36,11 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.validate_production_security()
-    yield
+    orchestrator.start_scheduler()
+    try:
+        yield
+    finally:
+        orchestrator.shutdown_scheduler()
 
 
 app = FastAPI(
@@ -88,6 +95,8 @@ app.include_router(ops.router)
 app.include_router(terminal.router)
 app.include_router(files.router)
 app.include_router(processes.router)
+app.include_router(alerts.router)
+app.include_router(platform.router)
 
 
 def _resolve_static_dir() -> Path | None:

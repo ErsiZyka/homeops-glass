@@ -1,18 +1,13 @@
-"""Telegram bots, Python scripts, and automation workload management (SQLite-backed)."""
+"""Telegram bots, Python scripts, and automation workload management (persistent + real logs)."""
 
 from __future__ import annotations
 
 import json
-import platform
-import shlex
-import subprocess
 import uuid
-from pathlib import Path
 from typing import Any
 
-from app.config import PROJECT_ROOT
 from app.db import db, utc_now_iso
-from app.services import docker_service
+from app.services import docker_service, orchestrator, processes_service
 from app.services.system_monitor import is_demo_mode
 from app.store import store
 
@@ -43,42 +38,25 @@ def create_workload(payload: dict[str, Any]) -> dict[str, Any]:
                 json.dumps(logs),
             ),
         )
+    orchestrator.sync_scheduler_jobs()
     return next(w for w in list_workloads() if w["id"] == wid)
 
 
 def delete_workload(workload_id: str) -> bool:
+    orchestrator.stop_background_script(workload_id)
     with db.connect() as conn:
         cur = conn.execute("DELETE FROM workloads WHERE id = ?", (workload_id,))
-        return cur.rowcount > 0
+        deleted = cur.rowcount > 0
+    if deleted:
+        orchestrator.sync_scheduler_jobs()
+    return deleted
 
 
-def _run_live_script(target: str) -> tuple[bool, list[str]]:
-    parts = shlex.split(target)
-    if not parts:
-        return False, ["[ERR] Comando script vuoto"]
-    script_path = Path(parts[0])
-    if not script_path.is_absolute():
-        script_path = PROJECT_ROOT / script_path
-    resolved = script_path.resolve()
-    allowed = [PROJECT_ROOT.resolve(), * [r.resolve() for r in __import__("app.config", fromlist=["get_settings"]).get_settings().resolved_file_roots]]
-    if not any(resolved.is_relative_to(root) for root in allowed):
-        return False, [f"[ERR] Percorso script non autorizzato: {script_path}"]
-    if not resolved.exists():
-        return False, [f"[ERR] Script non trovato: {resolved}"]
-    cmd = ["python3" if platform.system().lower() == "linux" else "python", str(resolved), *parts[1:]]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-    lines = [line for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip()]
-    if not lines:
-        lines = [f"[OK] Script terminato con exit code {proc.returncode}"]
-    return proc.returncode == 0, lines[-40:]
-
-
-def perform_action(workload_id: str, action: str) -> dict[str, Any]:
+async def perform_action(workload_id: str, action: str) -> dict[str, Any]:
     if action not in {"start", "stop", "restart", "run"}:
         raise ValueError(f"Azione non supportata: {action}")
 
-    workloads = list_workloads()
-    target_item = next((w for w in workloads if w["id"] == workload_id), None)
+    target_item = next((w for w in list_workloads() if w["id"] == workload_id), None)
     if target_item is None:
         raise KeyError(f"Workload non trovato: {workload_id}")
 
@@ -92,36 +70,37 @@ def perform_action(workload_id: str, action: str) -> dict[str, Any]:
         next_status = "stopped" if action == "stop" else "running"
         extra_logs.append(f"[{now}] Docker action '{action}' eseguita su {target_item['target']}")
     elif not demo and target_item["runtime"] == "systemd" and action in {"start", "stop", "restart"}:
-        proc = subprocess.run(
-            ["systemctl", action, target_item["target"]],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if proc.returncode != 0:
-            extra_logs.append(f"[{now}] systemctl {action} errore: {proc.stderr.strip() or proc.returncode}")
-            next_status = "error"
+        await processes_service.control_systemd_service(target_item["target"], action)
+        next_status = "stopped" if action == "stop" else "running"
+        extra_logs.append(f"[{now}] systemd {action} eseguito su {target_item['target']}")
+    elif target_item["runtime"] == "script":
+        if action == "stop":
+            orchestrator.stop_background_script(workload_id)
+            next_status = "stopped"
+            extra_logs.append(f"[{now}] Script '{target_item['name']}' fermato.")
         else:
-            next_status = "stopped" if action == "stop" else "running"
-            extra_logs.append(f"[{now}] systemd {action} eseguito su {target_item['target']}")
-    elif not demo and target_item["runtime"] == "script" and action in {"run", "start", "restart"}:
-        ok, out_lines = _run_live_script(target_item["target"])
-        extra_logs.extend([f"[{now}] {line}" for line in out_lines])
-        next_status = "idle" if ok else "error"
+            # Attempt real persistent background execution if the file exists, else demo preview if in demo mode
+            try:
+                if action == "restart":
+                    orchestrator.stop_background_script(workload_id)
+                pid = orchestrator.start_background_script(
+                    workload_id,
+                    target_item["target"],
+                    resource_limits=target_item.get("resource_limits"),
+                )
+                return next(w for w in list_workloads() if w["id"] == workload_id)
+            except FileNotFoundError:
+                if not demo:
+                    raise
+                next_status = "running" if action in {"start", "restart"} else "idle"
+                extra_logs.append(f"[{now}] Preview: esecuzione '{target_item['target']}' ({action})")
     else:
         if action == "stop":
             next_status = "stopped"
             extra_logs.append(f"[{now}] Servizio '{target_item['name']}' fermato.")
-        elif action == "start":
+        else:
             next_status = "running"
-            extra_logs.append(f"[{now}] Servizio '{target_item['name']}' avviato e operativo.")
-        elif action == "restart":
-            next_status = "running"
-            extra_logs.append(f"[{now}] Servizio '{target_item['name']}' riavviato con successo.")
-        elif action == "run":
-            next_status = "idle" if target_item["runtime"] == "script" else "running"
-            extra_logs.append(f"[{now}] Esecuzione manuale '{target_item['target']}' completata (exit 0).")
+            extra_logs.append(f"[{now}] Servizio '{target_item['name']}' -> {action}.")
 
     updated_logs = (target_item.get("logs", []) + extra_logs)[-80:]
     with db.connect() as conn:
@@ -132,8 +111,27 @@ def perform_action(workload_id: str, action: str) -> dict[str, Any]:
     return next(w for w in list_workloads() if w["id"] == workload_id)
 
 
-def get_logs(workload_id: str) -> dict[str, Any]:
+async def get_logs(workload_id: str) -> dict[str, Any]:
     item = next((w for w in list_workloads() if w["id"] == workload_id), None)
     if item is None:
         raise KeyError(f"Workload non trovato: {workload_id}")
+
+    # Real logs per runtime
+    if item["runtime"] == "docker":
+        try:
+            dlogs = docker_service.get_container_logs(item["target"], tail=120)
+            return {"id": item["id"], "name": item["name"], "lines": dlogs["lines"]}
+        except Exception:
+            pass
+    elif item["runtime"] == "systemd" and not is_demo_mode():
+        try:
+            slogs = await processes_service.get_systemd_logs(item["target"], lines=120)
+            return {"id": item["id"], "name": item["name"], "lines": slogs["lines"]}
+        except Exception:
+            pass
+    elif item["runtime"] == "script":
+        file_lines = orchestrator.read_workload_log_tail(workload_id, tail=120)
+        if file_lines:
+            return {"id": item["id"], "name": item["name"], "lines": file_lines}
+
     return {"id": item["id"], "name": item["name"], "lines": item.get("logs", [])}

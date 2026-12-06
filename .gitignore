@@ -17,7 +17,12 @@ npm-debug.log*
 # Environment & Local State
 .env
 data/*.json
+data/*.db
+data/*.db-wal
+data/*.db-shm
 *.log
+frontend/test-results/
+frontend/playwright-report/
 
 # IDE / OS
 .vscode/

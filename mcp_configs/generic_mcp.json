@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "mi9-control": {
-      "command": "python3",
+      "command": "/percorso/assoluto/dashboard-server/backend/.venv/bin/python",
       "args": [
         "/percorso/assoluto/dashboard-server/mcp_server/mi9_mcp_server.py"
       ],

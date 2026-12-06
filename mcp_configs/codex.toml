@@ -1,6 +1,6 @@
 # Configurazione MCP MI9 Control per OpenAI Codex CLI (~/.codex/config.toml)
 [mcp_servers.mi9_control]
-command = "python3"
+command = "/percorso/assoluto/dashboard-server/backend/.venv/bin/python"
 args = ["/percorso/assoluto/dashboard-server/mcp_server/mi9_mcp_server.py"]
 
 [mcp_servers.mi9_control.env]

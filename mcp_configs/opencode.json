@@ -4,7 +4,7 @@
     "mi9-control": {
       "type": "local",
       "command": [
-        "python3",
+        "/percorso/assoluto/dashboard-server/backend/.venv/bin/python",
         "/percorso/assoluto/dashboard-server/mcp_server/mi9_mcp_server.py"
       ],
       "environment": {

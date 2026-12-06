@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import login_with_csrf, step_up_headers  # noqa: E402
+
 os.environ.setdefault("DEMO_MODE", "true")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -37,7 +39,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     login_rate_limiter._failures.clear()
 
     with TestClient(app) as tc:
-        tc.post("/api/auth/login", json={"username": "admin", "password": "changeme-mi9"})
+        login_with_csrf(tc)
         yield tc
     get_settings.cache_clear()
 
@@ -76,13 +78,13 @@ def test_file_manager_crud_and_jail(client: TestClient, tmp_path: Path) -> None:
     assert dl.status_code == 200
     assert dl.content == b"ciao mi9"
 
-    # Delete requires X-MI9-Confirm: true
+    # Delete requires step-up token
     no_conf = client.delete("/api/files/delete", params={"path": "demo-app/hello.txt"})
-    assert no_conf.status_code == 400
+    assert no_conf.status_code == 403
     ok_del = client.delete(
         "/api/files/delete",
         params={"path": "demo-app/hello.txt"},
-        headers={"X-MI9-Confirm": "true"},
+        headers=step_up_headers(client, "file_delete", "demo-app/hello.txt"),
     )
     assert ok_del.status_code == 200
 
@@ -133,15 +135,18 @@ def test_ssh_profiles_and_processes_guard(client: TestClient) -> None:
     assert any(p["id"] == pid for p in listed)
     assert "secret" not in str(listed)
 
-    assert client.delete(f"/api/ssh/profiles/{pid}").status_code == 200
+    assert client.delete(
+        f"/api/ssh/profiles/{pid}",
+        headers=step_up_headers(client, "ssh_profile_delete", pid),
+    ).status_code == 200
 
     procs = client.get("/api/processes").json()["processes"]
     assert len(procs) >= 1
 
-    # Protected PID 1 must be 403 even with confirm header
+    # Protected PID 1 must be 403 even with step-up token
     kill_init = client.post(
         "/api/processes/1/signal",
-        headers={"X-MI9-Confirm": "true"},
+        headers=step_up_headers(client, "process_signal", "1"),
         json={"signal": "SIGTERM"},
     )
     assert kill_init.status_code == 403

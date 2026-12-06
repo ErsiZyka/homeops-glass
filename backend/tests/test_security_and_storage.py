@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import login_with_csrf, step_up_headers  # noqa: E402
+
 os.environ.setdefault("DEMO_MODE", "true")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -51,7 +53,7 @@ def test_scrypt_and_fernet_encryption() -> None:
 
 def test_fail_closed_in_production() -> None:
     bad_cfg = Settings(demo_mode="false")
-    with pytest.raises(RuntimeError, match="DEMO_MODE=false"):
+    with pytest.raises(RuntimeError, match="modalità produzione/live"):
         bad_cfg.validate_production_security()
 
     good_cfg = Settings(
@@ -102,12 +104,13 @@ def test_scoped_revocable_agent_tokens(client: TestClient) -> None:
 
 
 def test_ws_ticket_single_use_and_no_jwt_query(client: TestClient) -> None:
-    client.post("/api/auth/login", json={"username": "admin", "password": "changeme-mi9"})
-    ticket = client.post("/api/auth/ws-ticket").json()["ticket"]
+    login_with_csrf(client)
+    ticket = client.post("/api/auth/ws-ticket", json={"scope": "terminal"}).json()["ticket"]
     assert ticket
 
     # Clear cookie to prove ticket alone works once
     client.cookies.clear()
+    client.headers.pop("X-MI9-CSRF", None)
     with client.websocket_connect(f"/ws/terminal?ticket={ticket}") as ws:
         assert "MI9" in ws.receive_text()
 
@@ -122,20 +125,20 @@ def test_sqlite_backup_and_confirmed_restore(client: TestClient, tmp_path: Path,
     from app.config import get_settings
 
     get_settings.cache_clear()
-    client.post("/api/auth/login", json={"username": "admin", "password": "changeme-mi9"})
+    login_with_csrf(client)
 
     run_resp = client.post("/api/ops/backups/bkp-coolify/run")
     assert run_resp.status_code == 200
     assert run_resp.json()["backup"]["last_status"] == "success"
 
-    # Without X-MI9-Confirm -> 400
+    # Without X-MI9-StepUp-Token -> 403
     no_conf = client.post("/api/ops/backups/bkp-coolify/restore")
-    assert no_conf.status_code == 400
+    assert no_conf.status_code == 403
 
-    # With X-MI9-Confirm: true -> 200
+    # With server-side step-up token -> 200
     ok_conf = client.post(
         "/api/ops/backups/bkp-coolify/restore",
-        headers={"X-MI9-Confirm": "true"},
+        headers=step_up_headers(client, "backup_restore", "bkp-coolify"),
     )
     assert ok_conf.status_code == 200
     assert ok_conf.json()["ok"] is True

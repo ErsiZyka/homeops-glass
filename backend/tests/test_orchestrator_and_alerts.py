@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import login_with_csrf, step_up_headers  # noqa: E402
+
 os.environ.setdefault("DEMO_MODE", "true")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -39,7 +41,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     login_rate_limiter._failures.clear()
 
     with TestClient(app) as tc:
-        tc.post("/api/auth/login", json={"username": "admin", "password": "changeme-mi9"})
+        login_with_csrf(tc)
         yield tc
     get_settings.cache_clear()
 
@@ -104,11 +106,11 @@ def test_alerts_and_platform_snapshot_restore(client: TestClient) -> None:
     assert snap["ok"] is True
     snap_name = snap["name"]
 
-    # Restore requires X-MI9-Confirm: true
-    assert client.post("/api/platform/restore", json={"name": snap_name}).status_code == 400
+    # Restore requires server-side step-up token
+    assert client.post("/api/platform/restore", json={"name": snap_name}).status_code == 403
     restored = client.post(
         "/api/platform/restore",
-        headers={"X-MI9-Confirm": "true"},
+        headers=step_up_headers(client, "platform_restore", "*"),
         json={"name": snap_name},
     )
     assert restored.status_code == 200

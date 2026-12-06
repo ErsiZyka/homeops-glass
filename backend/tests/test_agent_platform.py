@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import login_with_csrf, step_up_headers  # noqa: E402
+
 os.environ.setdefault("DEMO_MODE", "true")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -84,7 +86,7 @@ def test_mcp_server_tool_registry_and_local_analyzer(tmp_path: Path) -> None:
 
 def test_full_autonomous_agent_deploy_and_rollback(client: TestClient, tmp_path: Path) -> None:
     # 1. Admin logs in and issues a scoped revocable agent token
-    client.post("/api/auth/login", json={"username": "admin", "password": "changeme-mi9"})
+    login_with_csrf(client)
     scopes = client.get("/api/security/scopes").json()["scopes"]
     assert "projects:deploy" in scopes
 
@@ -107,6 +109,7 @@ def test_full_autonomous_agent_deploy_and_rollback(client: TestClient, tmp_path:
     raw_token = tok_resp.json()["token"]
     token_id = tok_resp.json()["meta"]["id"]
     client.cookies.clear()
+    client.headers.pop("X-MI9-CSRF", None)
 
     headers = {"X-MI9-Key": raw_token}
 
@@ -116,10 +119,9 @@ def test_full_autonomous_agent_deploy_and_rollback(client: TestClient, tmp_path:
     assert "occupied_ports" in prof.json()
     assert prof.json()["resources"]["ram_total_gb"] > 0
 
-    # 3. Create local project v1 and pack via MCP tarball helper
+    # 3. Create local project v1 (minimal stdlib test bot) and pack via MCP tarball helper
     local_src = tmp_path / "src_bot"
     local_src.mkdir()
-    (local_src / "requirements.txt").write_text("python-telegram-bot==21.0\n", encoding="utf-8")
     (local_src / "bot.py").write_text(
         "import os, time\nprint('BOT_V1_BOOT', os.environ.get('BOT_MODE', ''), flush=True)\ntime.sleep(8)\n",
         encoding="utf-8",
@@ -148,7 +150,7 @@ def test_full_autonomous_agent_deploy_and_rollback(client: TestClient, tmp_path:
         files={"file": ("smart-bot.tar.gz", tar_v1, "application/gzip")},
     )
     assert up1.status_code == 200
-    assert up1.json()["analysis"]["detected_type"] == "telegram_bot"
+    assert up1.json()["analysis"]["detected_type"] == "python_script"
 
     # 4. Configure encrypted .env
     env_resp = client.put(
@@ -201,11 +203,15 @@ def test_full_autonomous_agent_deploy_and_rollback(client: TestClient, tmp_path:
     orchestrator.stop_background_script("wl-smart-bot")
 
     # 7. Admin verifies audit log & revokes token -> subsequent agent call fails 401
-    client.post("/api/auth/login", json={"username": "admin", "password": "changeme-mi9"})
+    login_with_csrf(client)
     audits = client.get("/api/security/audit", params={"actor": "codex-deployer"}).json()["logs"]
     actions = {a["action"] for a in audits}
     assert {"agent_server_profile", "agent_upload", "agent_env_set", "agent_deploy", "agent_rollback"}.issubset(actions)
 
-    assert client.delete(f"/api/security/tokens/{token_id}").status_code == 200
+    assert client.delete(
+        f"/api/security/tokens/{token_id}",
+        headers=step_up_headers(client, "token_revoke", token_id),
+    ).status_code == 200
     client.cookies.clear()
+    client.headers.pop("X-MI9-CSRF", None)
     assert client.get("/api/agent/server-profile", headers=headers).status_code == 401

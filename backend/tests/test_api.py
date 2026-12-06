@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import login_with_csrf, step_up_headers  # noqa: E402
+
 os.environ.setdefault("DEMO_MODE", "true")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -36,6 +38,7 @@ def _login(client: TestClient) -> None:
     )
     assert resp.status_code == 200
     assert resp.json()["authenticated"] is True
+    client.headers.update({"X-MI9-CSRF": resp.json()["csrf_token"]})
 
 
 def test_health_and_auth_guard(client: TestClient) -> None:
@@ -119,7 +122,7 @@ def test_agent_registration_and_workloads(client: TestClient) -> None:
             "runtime": "docker",
             "path": "/srv/projects/bot-prezzi",
             "url": "https://prezzi.mi9.local",
-            "docker_container": "bot-prezzi",
+            "docker_container": "tg-bot-server",
             "description": "Bot deployato automaticamente dall'agente",
         },
     )
@@ -136,7 +139,10 @@ def test_agent_registration_and_workloads(client: TestClient) -> None:
     run_wl = client.post("/api/workloads/wl-bot-prezzi/restart")
     assert run_wl.status_code == 200
 
-    deleted = client.delete(f"/api/projects/{proj_id}")
+    deleted = client.delete(
+        f"/api/projects/{proj_id}",
+        headers=step_up_headers(client, "project_delete", proj_id),
+    )
     assert deleted.status_code == 200
 
 
@@ -170,7 +176,8 @@ def test_ai_ops_and_terminal_ws(client: TestClient) -> None:
     lid = link.json()["link"]["id"]
     assert client.delete(f"/api/ops/links/{lid}").status_code == 200
 
-    with client.websocket_connect("/ws/terminal") as ws:
+    ticket = client.post("/api/auth/ws-ticket", json={"scope": "terminal"}).json()["ticket"]
+    with client.websocket_connect(f"/ws/terminal?ticket={ticket}") as ws:
         banner = ws.receive_text()
         assert "MI9" in banner or "mi9" in banner
         ws.send_text("pwd\r")

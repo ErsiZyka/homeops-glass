@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import uuid as uuid_mod
 from typing import Any
@@ -10,6 +11,17 @@ import httpx
 
 from app.config import get_settings
 from app.db import utc_now_iso
+from app.security import redact_secrets
+from app.services.system_monitor import is_demo_mode
+
+_COOLIFY_UUID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
+
+
+def _validate_uuid(uuid: str) -> str:
+    clean = (uuid or "").strip()
+    if not _COOLIFY_UUID_RE.match(clean):
+        raise ValueError(f"UUID risorsa Coolify non valido: {uuid}")
+    return clean
 
 _mock_lock = threading.RLock()
 _MOCK_COOLIFY_RESOURCES: list[dict[str, Any]] = [
@@ -108,7 +120,7 @@ def _segment_for(kind: str) -> str:
 
 def _is_live_coolify() -> bool:
     s = get_settings()
-    return s.demo_mode != "true" and bool(s.coolify_api_token.strip())
+    return (not is_demo_mode()) and bool(s.coolify_api_token.strip())
 
 
 def _headers() -> dict[str, str]:
@@ -154,11 +166,11 @@ async def get_coolify_overview() -> dict[str, Any]:
                 "connected": False,
                 "endpoint": base_url,
                 "token_configured": True,
-                "error": f"Errore connessione Coolify: {exc}",
+                "error": f"Errore connessione Coolify: {redact_secrets(str(exc))}",
                 "resources": [],
             }
 
-    if settings.demo_mode == "false":
+    if not is_demo_mode():
         return {
             "mode": "live",
             "connected": False,
@@ -180,6 +192,7 @@ async def get_coolify_overview() -> dict[str, Any]:
 
 
 async def resource_action(uuid: str, action: str, kind: str = "application") -> dict[str, Any]:
+    clean_uuid = _validate_uuid(uuid)
     if action not in {"start", "stop", "restart", "deploy"}:
         raise ValueError(f"Azione Coolify non valida: {action}")
 
@@ -193,26 +206,26 @@ async def resource_action(uuid: str, action: str, kind: str = "application") -> 
                 if action == "deploy":
                     resp = await client.get(
                         f"{base_url}/api/v1/deploy",
-                        params={"uuid": uuid, "force": "true"},
+                        params={"uuid": clean_uuid, "force": "true"},
                         headers=_headers(),
                     )
                 else:
                     resp = await client.post(
-                        f"{base_url}/api/v1/{seg}/{uuid}/{action}",
+                        f"{base_url}/api/v1/{seg}/{clean_uuid}/{action}",
                         headers=_headers(),
                     )
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Errore di rete verso Coolify: {exc}") from exc
+            raise RuntimeError(f"Errore di rete verso Coolify: {redact_secrets(str(exc))}") from exc
         if resp.status_code in {200, 201, 202}:
-            return {"ok": True, "mode": "live", "uuid": uuid, "action": action}
-        raise RuntimeError(f"Coolify API HTTP {resp.status_code}: {resp.text[:200]}")
+            return {"ok": True, "mode": "live", "uuid": clean_uuid, "action": action}
+        raise RuntimeError(f"Coolify API HTTP {resp.status_code}")
 
-    if settings.demo_mode == "false":
+    if not is_demo_mode():
         raise RuntimeError("COOLIFY_API_TOKEN non configurato in modalità live")
 
     with _mock_lock:
         for res in _MOCK_COOLIFY_RESOURCES:
-            if res["uuid"] == uuid:
+            if res["uuid"] == clean_uuid:
                 now = utc_now_iso()
                 if action == "stop":
                     res["status"] = "exited:stopped"
@@ -229,10 +242,11 @@ async def resource_action(uuid: str, action: str, kind: str = "application") -> 
                     "mode": "demo",
                     "resource": {k: v for k, v in res.items() if k not in {"envs", "logs"}},
                 }
-    raise KeyError(f"Risorsa Coolify non trovata: {uuid}")
+    raise KeyError(f"Risorsa Coolify non trovata: {clean_uuid}")
 
 
 async def get_resource_logs(uuid: str, kind: str = "application", lines: int = 120) -> dict[str, Any]:
+    clean_uuid = _validate_uuid(uuid)
     settings = get_settings()
     base_url = settings.coolify_url.rstrip("/")
 
@@ -241,32 +255,32 @@ async def get_resource_logs(uuid: str, kind: str = "application", lines: int = 1
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(
-                    f"{base_url}/api/v1/{seg}/{uuid}/logs",
+                    f"{base_url}/api/v1/{seg}/{clean_uuid}/logs",
                     params={"lines": lines},
                     headers=_headers(),
                 )
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Errore lettura log Coolify: {exc}") from exc
+            raise RuntimeError(f"Errore lettura log Coolify: {redact_secrets(str(exc))}") from exc
         if resp.status_code != 200:
             raise RuntimeError(f"Coolify logs HTTP {resp.status_code}")
         raw = resp.json()
         if isinstance(raw, dict):
             text = raw.get("logs", "")
-            log_lines = [l for l in str(text).splitlines() if l.strip()]
+            log_lines = [redact_secrets(l) for l in str(text).splitlines() if l.strip()]
         elif isinstance(raw, list):
-            log_lines = [str(l) for l in raw]
+            log_lines = [redact_secrets(str(l)) for l in raw]
         else:
-            log_lines = [str(raw)]
-        return {"uuid": uuid, "mode": "live", "lines": log_lines[-lines:]}
+            log_lines = [redact_secrets(str(raw))]
+        return {"uuid": clean_uuid, "mode": "live", "lines": log_lines[-lines:]}
 
-    if settings.demo_mode == "false":
+    if not is_demo_mode():
         raise RuntimeError("COOLIFY_API_TOKEN non configurato")
 
     with _mock_lock:
         for res in _MOCK_COOLIFY_RESOURCES:
-            if res["uuid"] == uuid:
-                return {"uuid": uuid, "name": res["name"], "mode": "demo", "lines": res["logs"][-lines:]}
-    raise KeyError(f"Risorsa Coolify non trovata: {uuid}")
+            if res["uuid"] == clean_uuid:
+                return {"uuid": clean_uuid, "name": res["name"], "mode": "demo", "lines": res["logs"][-lines:]}
+    raise KeyError(f"Risorsa Coolify non trovata: {clean_uuid}")
 
 
 async def list_deployments() -> list[dict[str, Any]]:
@@ -281,7 +295,7 @@ async def list_deployments() -> list[dict[str, Any]]:
         except httpx.HTTPError:
             return []
         return []
-    if settings.demo_mode == "false":
+    if not is_demo_mode():
         return []
     with _mock_lock:
         return [
@@ -296,45 +310,65 @@ async def list_deployments() -> list[dict[str, Any]]:
         ]
 
 
-async def get_resource_envs(uuid: str) -> list[dict[str, str]]:
+async def get_resource_envs(uuid: str, mask_values: bool = False) -> list[dict[str, str]]:
+    clean_uuid = _validate_uuid(uuid)
     settings = get_settings()
     base_url = settings.coolify_url.rstrip("/")
     if _is_live_coolify():
-        async with httpx.AsyncClient(timeout=6.0) as client:
-            resp = await client.get(f"{base_url}/api/v1/applications/{uuid}/envs", headers=_headers())
-            if resp.status_code != 200:
-                raise RuntimeError(f"Coolify envs HTTP {resp.status_code}")
-            return [
-                {"key": str(e.get("key", "")), "value": str(e.get("value", ""))}
-                for e in (resp.json() or [])
-            ]
-    if settings.demo_mode == "false":
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                resp = await client.get(f"{base_url}/api/v1/applications/{clean_uuid}/envs", headers=_headers())
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Errore rete Coolify envs: {redact_secrets(str(exc))}") from exc
+        if resp.status_code != 200:
+            raise RuntimeError(f"Coolify envs HTTP {resp.status_code}")
+        return [
+            {
+                "key": str(e.get("key", "")),
+                "value": "••••••••" if mask_values else str(e.get("value", "")),
+            }
+            for e in (resp.json() or [])
+        ]
+    if not is_demo_mode():
         raise RuntimeError("COOLIFY_API_TOKEN non configurato")
     with _mock_lock:
         for r in _MOCK_COOLIFY_RESOURCES:
-            if r["uuid"] == uuid:
-                return list(r.get("envs", []))
-    raise KeyError(f"Risorsa Coolify non trovata: {uuid}")
+            if r["uuid"] == clean_uuid:
+                return [
+                    {"key": e["key"], "value": "••••••••" if mask_values else e["value"]}
+                    for e in r.get("envs", [])
+                ]
+    raise KeyError(f"Risorsa Coolify non trovata: {clean_uuid}")
 
 
 async def set_resource_env(uuid: str, key: str, value: str) -> dict[str, Any]:
+    clean_uuid = _validate_uuid(uuid)
     settings = get_settings()
     base_url = settings.coolify_url.rstrip("/")
     if _is_live_coolify():
-        async with httpx.AsyncClient(timeout=6.0) as client:
-            resp = await client.post(
-                f"{base_url}/api/v1/applications/{uuid}/envs",
-                headers=_headers(),
-                json={"key": key, "value": value, "is_preview": False},
-            )
-            if resp.status_code not in {200, 201}:
-                raise RuntimeError(f"Coolify env update HTTP {resp.status_code}: {resp.text[:200]}")
-            return {"ok": True, "mode": "live"}
-    if settings.demo_mode == "false":
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                resp = await client.post(
+                    f"{base_url}/api/v1/applications/{clean_uuid}/envs",
+                    headers=_headers(),
+                    json={"key": key, "value": value, "is_preview": False},
+                )
+                if resp.status_code == 409:
+                    resp = await client.patch(
+                        f"{base_url}/api/v1/applications/{clean_uuid}/envs",
+                        headers=_headers(),
+                        json={"key": key, "value": value, "is_preview": False},
+                    )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Errore rete aggiornamento env Coolify: {redact_secrets(str(exc))}") from exc
+        if resp.status_code not in {200, 201}:
+            raise RuntimeError(f"Coolify env update HTTP {resp.status_code}")
+        return {"ok": True, "mode": "live"}
+    if not is_demo_mode():
         raise RuntimeError("COOLIFY_API_TOKEN non configurato")
     with _mock_lock:
         for r in _MOCK_COOLIFY_RESOURCES:
-            if r["uuid"] == uuid:
+            if r["uuid"] == clean_uuid:
                 envs = r.setdefault("envs", [])
                 for item in envs:
                     if item["key"] == key:
@@ -342,23 +376,26 @@ async def set_resource_env(uuid: str, key: str, value: str) -> dict[str, Any]:
                         return {"ok": True, "mode": "demo"}
                 envs.append({"key": key, "value": value})
                 return {"ok": True, "mode": "demo"}
-    raise KeyError(f"Risorsa Coolify non trovata: {uuid}")
+    raise KeyError(f"Risorsa Coolify non trovata: {clean_uuid}")
 
 
 async def create_application(payload: dict[str, Any]) -> dict[str, Any]:
     settings = get_settings()
     base_url = settings.coolify_url.rstrip("/")
     if _is_live_coolify():
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"{base_url}/api/v1/applications/public",
-                headers=_headers(),
-                json=payload,
-            )
-            if resp.status_code not in {200, 201}:
-                raise RuntimeError(f"Coolify create app HTTP {resp.status_code}: {resp.text[:200]}")
-            return resp.json()
-    if settings.demo_mode == "false":
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(
+                    f"{base_url}/api/v1/applications/public",
+                    headers=_headers(),
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Errore rete creazione app Coolify: {redact_secrets(str(exc))}") from exc
+        if resp.status_code not in {200, 201}:
+            raise RuntimeError(f"Coolify create app HTTP {resp.status_code}")
+        return resp.json()
+    if not is_demo_mode():
         raise RuntimeError("COOLIFY_API_TOKEN non configurato")
     new_uuid = f"app-{uuid_mod.uuid4().hex[:8]}"
     record = {

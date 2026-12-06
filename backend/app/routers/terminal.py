@@ -1,11 +1,11 @@
-"""Authenticated WebSocket terminal & SSH profile management routes."""
+"""Authenticated WebSocket terminal & SSH profile management routes (step-up delete)."""
 
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, status
 from pydantic import BaseModel, Field
 
-from app.auth import get_current_user, verify_ws_auth
+from app.auth import get_current_user, require_step_up, verify_ws_auth
 from app.config import get_settings
 from app.db import db
 from app.services import ssh_service, terminal_service
@@ -35,7 +35,12 @@ def add_profile(
     request: Request,
     user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    profile = ssh_service.create_ssh_profile(payload.model_dump())
+    try:
+        profile = ssh_service.create_ssh_profile(payload.model_dump())
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     db.record_audit(
         user,
         "admin",
@@ -47,7 +52,12 @@ def add_profile(
     return {"profile": profile}
 
 
-@router.delete("/api/ssh/profiles/{profile_id}")
+@router.delete(
+    "/api/ssh/profiles/{profile_id}",
+    dependencies=[
+        Depends(require_step_up("ssh_profile_delete", lambda r: r.path_params.get("profile_id", "*")))
+    ],
+)
 def remove_profile(
     profile_id: str,
     request: Request,
@@ -68,7 +78,7 @@ def remove_profile(
 
 @router.websocket("/ws/terminal")
 async def terminal_ws(websocket: WebSocket) -> None:
-    user = verify_ws_auth(websocket, get_settings())
+    user = verify_ws_auth(websocket, get_settings(), expected_scope="terminal")
     if not user:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return

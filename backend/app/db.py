@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import platform
 import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -16,6 +17,28 @@ from app.config import get_settings
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_iso_utc(raw: str) -> datetime | None:
+    try:
+        clean = raw.strip()
+        if clean.endswith("Z"):
+            clean = clean[:-1] + "+00:00"
+        dt = datetime.fromisoformat(clean)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _is_demo_env() -> bool:
+    cfg = get_settings()
+    if cfg.demo_mode == "true":
+        return True
+    if cfg.demo_mode == "false":
+        return False
+    return platform.system().lower() != "linux"
 
 
 class Database:
@@ -39,10 +62,13 @@ class Database:
         with self._lock:
             conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA busy_timeout=15000;")
             key = str(path.resolve())
             if key not in self._initialized_paths:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA wal_autocheckpoint=1000;")
                 self._migrate_and_seed(conn)
                 self._initialized_paths.add(key)
             try:
@@ -206,6 +232,33 @@ class Database:
                 known_hosts_policy TEXT NOT NULL DEFAULT 'tofu',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS step_up_tokens (
+                jti TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                action TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS revoked_jwts (
+                jti TEXT PRIMARY KEY,
+                expires_at TEXT NOT NULL
+            );
+            """
+        )
+        # Safe additive migrations for existing SQLite files
+        self._ensure_column(conn, "agent_tokens", "allowed_slugs_json", "TEXT NOT NULL DEFAULT '[]'")
+        self._ensure_column(conn, "workloads", "desired_state", "TEXT NOT NULL DEFAULT 'stopped'")
+        self._ensure_column(conn, "workloads", "pid_create_time", "REAL DEFAULT NULL")
+        self._ensure_column(conn, "backup_runs", "sha256", "TEXT NOT NULL DEFAULT ''")
+        conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor, action);
+            CREATE INDEX IF NOT EXISTS idx_alerts_ack ON alerts(acknowledged, created_at);
+            CREATE INDEX IF NOT EXISTS idx_backup_runs_bid ON backup_runs(backup_id, id);
             """
         )
         applied = conn.execute("SELECT version FROM schema_migrations WHERE version = 1").fetchone()
@@ -216,8 +269,15 @@ class Database:
             )
         self._seed_defaults(conn)
 
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
     def _seed_defaults(self, conn: sqlite3.Connection) -> None:
         now = utc_now_iso()
+        demo = _is_demo_env()
         if conn.execute("SELECT COUNT(*) FROM hardware_checklist").fetchone()[0] == 0:
             items = [
                 ("ram-type-freq", "Tipologia e frequenza RAM", "Verificare DDR5 / LPDDR5 e frequenza (es. 5600 MT/s, dual-channel)", 0, ""),
@@ -231,7 +291,7 @@ class Database:
                 items,
             )
 
-        if conn.execute("SELECT COUNT(*) FROM quick_links").fetchone()[0] == 0:
+        if demo and conn.execute("SELECT COUNT(*) FROM quick_links").fetchone()[0] == 0:
             links = [
                 ("link-coolify", "Coolify Pannello", "http://localhost:8000", "Coolify", "Pannello deploy container, domini e SSL"),
                 ("link-api", "API Gateway / Docs", "http://localhost:8088/api/docs", "API", "Documentazione OpenAPI MI9 Control"),
@@ -243,22 +303,30 @@ class Database:
             )
 
         if conn.execute("SELECT COUNT(*) FROM backups").fetchone()[0] == 0:
-            backups = [
-                ("bkp-postgres", "PostgreSQL Principale", "PostgreSQL 16", "postgres_docker", "postgres-main", "03:00 ogni giorno", "0 3 * * *", now, "success", 184.6, 14),
-                ("bkp-coolify", "Configurazione & Dati MI9", "SQLite + Progetti", "sqlite_platform", "mi9_control.db", "03:30 ogni giorno", "30 3 * * *", now, "success", 12.4, 30),
-                ("bkp-projects", "Archivio Progetti /srv/projects", "Tar Gzip", "tar_dir", "projects_dir", "Ogni notte 04:00", "0 4 * * *", now, "success", 42.0, 7),
-            ]
+            if demo:
+                backups = [
+                    ("bkp-postgres", "PostgreSQL Principale", "PostgreSQL 16", "postgres_docker", "postgres-main", "03:00 ogni giorno", "0 3 * * *", now, "success", 184.6, 14),
+                    ("bkp-coolify", "Configurazione & Dati MI9", "SQLite + Progetti", "sqlite_platform", "mi9_control.db", "03:30 ogni giorno", "30 3 * * *", now, "success", 12.4, 30),
+                    ("bkp-projects", "Archivio Progetti /srv/projects", "Tar Gzip", "tar_dir", "projects_dir", "Ogni notte 04:00", "0 4 * * *", now, "success", 42.0, 7),
+                ]
+            else:
+                backups = [
+                    ("bkp-postgres", "PostgreSQL Principale", "PostgreSQL 16", "postgres_docker", "postgres-main", "03:00 ogni giorno", "0 3 * * *", None, "idle", 0.0, 14),
+                    ("bkp-coolify", "Configurazione & Dati MI9", "SQLite Platform", "sqlite_platform", "mi9_control.db", "03:30 ogni giorno", "30 3 * * *", None, "idle", 0.0, 30),
+                    ("bkp-projects", "Archivio Progetti /srv/projects", "Tar Gzip", "tar_dir", "projects_dir", "Ogni notte 04:00", "0 4 * * *", None, "idle", 0.0, 7),
+                ]
             conn.executemany(
                 """INSERT INTO backups (id, name, database_type, strategy, target, schedule, schedule_cron, last_run, last_status, last_size_mb, retention_days)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 backups,
             )
-            conn.execute(
-                "INSERT INTO backup_runs (backup_id, timestamp, status, size_mb, duration_s, artifact_path, message) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ("bkp-postgres", now, "success", 184.6, 11.2, "", "Backup iniziale registrato"),
-            )
+            if demo:
+                conn.execute(
+                    "INSERT INTO backup_runs (backup_id, timestamp, status, size_mb, duration_s, artifact_path, message) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("bkp-postgres", now, "success", 184.6, 11.2, "", "Backup iniziale registrato"),
+                )
 
-        if conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0:
+        if demo and conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0:
             projects = [
                 ("proj-portfolio", "Sito Portfolio & API", "portfolio-web", "web", "coolify", "/srv/projects/portfolio-web", "http://localhost:3000", "app-portfolio-web", "web-portfolio-api", "running", "coolify", "v1", "", json.dumps([{"version": "v1", "timestamp": now, "deployed_by": "coolify"}]), "", "[]", "", "{}", now, now, now, "Sito web personale e backend FastAPI pubblicati tramite Coolify."),
                 ("proj-tg-alert", "Bot Alert Server", "tg-bot-server", "telegram_bot", "docker", "/srv/projects/tg-bot-server", "", "", "tg-bot-server", "running", "agent", "v1", "", json.dumps([{"version": "v1", "timestamp": now, "deployed_by": "agent"}]), "", "[]", "", "{}", now, now, now, "Bot Telegram 24/7 per alert CPU, temperature e spazio SSD su MI9."),
@@ -270,7 +338,7 @@ class Database:
                 projects,
             )
 
-        if conn.execute("SELECT COUNT(*) FROM workloads").fetchone()[0] == 0:
+        if demo and conn.execute("SELECT COUNT(*) FROM workloads").fetchone()[0] == 0:
             workloads = [
                 ("tg-bot-server", "Bot Alert Server", "telegram_bot", "docker", "tg-bot-server", "Sempre attivo (24/7)", "", "Notifiche Telegram su CPU, temp, SSD e container.", "running", now, 1, None, None, "", "{}", json.dumps(["[INFO] Connesso alle API Telegram", "[OK] Heartbeat attivo"])),
                 ("tg-bot-ai", "Bot Assistente AI", "telegram_bot", "docker", "tg-bot-ai", "Sempre attivo (24/7)", "", "Bot Telegram collegato a Ollama locale.", "running", now, 1, None, None, "", "{}", json.dumps(["[INFO] Endpoint Ollama configurato"])),
@@ -358,8 +426,7 @@ class Database:
                 ),
             )
             conn.execute(
-                """DELETE FROM telemetry_samples
-                   WHERE id NOT IN (SELECT id FROM telemetry_samples ORDER BY id DESC LIMIT 2000)"""
+                "DELETE FROM telemetry_samples WHERE id <= (SELECT MAX(id) - 2000 FROM telemetry_samples)"
             )
 
     def get_telemetry_history(self, limit: int = 60) -> list[dict[str, Any]]:
@@ -382,21 +449,29 @@ class Database:
         ]
 
     def create_agent_token(
-        self, name: str, token_hash: str, prefix: str, scopes: list[str], expires_at: str | None = None
+        self,
+        name: str,
+        token_hash: str,
+        prefix: str,
+        scopes: list[str],
+        expires_at: str | None = None,
+        allowed_slugs: list[str] | None = None,
     ) -> dict[str, Any]:
         tid = f"tok-{uuid.uuid4().hex[:8]}"
         now = utc_now_iso()
+        slugs = [s.strip().lower() for s in (allowed_slugs or []) if s.strip()]
         with self.connect() as conn:
             conn.execute(
-                """INSERT INTO agent_tokens (id, name, token_hash, prefix, scopes_json, expires_at, revoked, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, 0, ?)""",
-                (tid, name, token_hash, prefix, json.dumps(scopes), expires_at, now),
+                """INSERT INTO agent_tokens (id, name, token_hash, prefix, scopes_json, allowed_slugs_json, expires_at, revoked, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                (tid, name, token_hash, prefix, json.dumps(scopes), json.dumps(slugs), expires_at, now),
             )
         return {
             "id": tid,
             "name": name,
             "prefix": prefix,
             "scopes": scopes,
+            "allowed_slugs": slugs,
             "expires_at": expires_at,
             "revoked": False,
             "created_at": now,
@@ -412,6 +487,7 @@ class Database:
                 "name": r["name"],
                 "prefix": r["prefix"],
                 "scopes": json.loads(r["scopes_json"]),
+                "allowed_slugs": json.loads(r["allowed_slugs_json"] or "[]"),
                 "expires_at": r["expires_at"],
                 "revoked": bool(r["revoked"]),
                 "created_at": r["created_at"],
@@ -421,6 +497,8 @@ class Database:
         ]
 
     def find_active_agent_token(self, token_hash: str) -> dict[str, Any] | None:
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="seconds")
         with self.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM agent_tokens WHERE token_hash = ? AND revoked = 0",
@@ -429,22 +507,103 @@ class Database:
             if row is None:
                 return None
             exp = row["expires_at"]
-            if exp and exp < utc_now_iso():
-                return None
-            conn.execute(
-                "UPDATE agent_tokens SET last_used_at = ? WHERE id = ?",
-                (utc_now_iso(), row["id"]),
-            )
+            if exp:
+                exp_dt = _parse_iso_utc(exp)
+                if exp_dt is None or exp_dt < now_dt:
+                    return None
+            last_used = _parse_iso_utc(row["last_used_at"] or "")
+            if last_used is None or (now_dt - last_used).total_seconds() >= 60:
+                conn.execute(
+                    "UPDATE agent_tokens SET last_used_at = ? WHERE id = ?",
+                    (now_iso, row["id"]),
+                )
             return {
                 "id": row["id"],
                 "name": row["name"],
                 "scopes": json.loads(row["scopes_json"]),
+                "allowed_slugs": json.loads(row["allowed_slugs_json"] or "[]"),
             }
 
     def revoke_agent_token(self, token_id: str) -> bool:
         with self.connect() as conn:
             cur = conn.execute("UPDATE agent_tokens SET revoked = 1 WHERE id = ?", (token_id,))
             return cur.rowcount > 0
+
+    def store_step_up_token(
+        self, jti: str, username: str, action: str, resource: str, expires_at: str
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """INSERT INTO step_up_tokens (jti, username, action, resource, expires_at, used)
+                   VALUES (?, ?, ?, ?, ?, 0)""",
+                (jti, username, action, resource, expires_at),
+            )
+
+    def consume_step_up_token(self, jti: str, username: str, action: str, resource: str) -> bool:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM step_up_tokens WHERE jti = ? AND username = ? AND action = ? AND resource = ? AND used = 0",
+                (jti, username, action, resource),
+            ).fetchone()
+            if row is None:
+                return False
+            exp_dt = _parse_iso_utc(row["expires_at"])
+            if exp_dt is None or exp_dt < datetime.now(timezone.utc):
+                return False
+            cur = conn.execute(
+                "UPDATE step_up_tokens SET used = 1 WHERE jti = ? AND used = 0",
+                (jti,),
+            )
+            return cur.rowcount == 1
+
+    def revoke_jwt(self, jti: str, expires_at: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_jwts (jti, expires_at) VALUES (?, ?)",
+                (jti, expires_at),
+            )
+
+    def is_jwt_revoked(self, jti: str) -> bool:
+        with self.connect() as conn:
+            row = conn.execute("SELECT 1 FROM revoked_jwts WHERE jti = ?", (jti,)).fetchone()
+            return row is not None
+
+    def checkpoint_wal(self) -> None:
+        with self.connect() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+    def prune_old_records(self) -> dict[str, int]:
+        """Enforce table retention to prevent unbounded SQLite growth on 256 GB NVMe."""
+        now_dt = datetime.now(timezone.utc)
+        audit_cutoff = (now_dt - timedelta(days=90)).isoformat(timespec="seconds")
+        alert_cutoff = (now_dt - timedelta(days=30)).isoformat(timespec="seconds")
+        now_iso = now_dt.isoformat(timespec="seconds")
+        deleted: dict[str, int] = {}
+        with self.connect() as conn:
+            c1 = conn.execute("DELETE FROM audit_logs WHERE timestamp < ?", (audit_cutoff,))
+            c1b = conn.execute(
+                "DELETE FROM audit_logs WHERE id <= (SELECT MAX(id) - 50000 FROM audit_logs)"
+            )
+            deleted["audit_logs"] = c1.rowcount + c1b.rowcount
+            c2 = conn.execute(
+                "DELETE FROM alerts WHERE acknowledged = 1 AND COALESCE(acknowledged_at, created_at) < ?",
+                (alert_cutoff,),
+            )
+            deleted["alerts"] = c2.rowcount
+            c3 = conn.execute("DELETE FROM step_up_tokens WHERE expires_at < ?", (now_iso,))
+            deleted["step_up_tokens"] = c3.rowcount
+            c4 = conn.execute("DELETE FROM revoked_jwts WHERE expires_at < ?", (now_iso,))
+            deleted["revoked_jwts"] = c4.rowcount
+            c5 = conn.execute(
+                """DELETE FROM backup_runs WHERE id NOT IN (
+                       SELECT id FROM (
+                           SELECT id, ROW_NUMBER() OVER (PARTITION BY backup_id ORDER BY id DESC) AS rn
+                           FROM backup_runs
+                       ) WHERE rn <= 100
+                   )"""
+            )
+            deleted["backup_runs"] = c5.rowcount
+        return deleted
 
 
 db = Database()

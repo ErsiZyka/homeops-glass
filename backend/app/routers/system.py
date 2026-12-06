@@ -1,4 +1,4 @@
-"""Hardware telemetry, MI9 specifications, checklist, and live WebSocket stream."""
+"""Hardware telemetry, MI9 specifications, checklist, and cached live WebSocket stream."""
 
 import asyncio
 from typing import Any
@@ -47,15 +47,15 @@ def update_checklist(
 
 @router.websocket("/ws/telemetry")
 async def telemetry_ws(websocket: WebSocket) -> None:
-    user = verify_ws_auth(websocket, get_settings())
+    user = verify_ws_auth(websocket, get_settings(), expected_scope="telemetry")
     if not user:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
     await websocket.accept()
     try:
         while True:
-            snapshot = system_monitor.get_system_snapshot()
+            snapshot = await asyncio.to_thread(system_monitor.get_system_snapshot)
             await websocket.send_json(snapshot)
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(2.5)
     except WebSocketDisconnect:
         return

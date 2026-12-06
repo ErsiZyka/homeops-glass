@@ -1,4 +1,4 @@
-"""Multi-session WebSocket terminal service (asyncssh host PTY, safe Linux PTY, or demo shell)."""
+"""Multi-session WebSocket terminal service (asyncssh host PTY, safe non-blocking Linux PTY, or demo shell)."""
 
 from __future__ import annotations
 
@@ -6,22 +6,25 @@ import asyncio
 import json
 import os
 import shlex
+import signal
 import subprocess
 from pathlib import Path
 from typing import Any
 
-import asyncssh
 from fastapi import WebSocket, WebSocketDisconnect
 
 from app.config import get_settings
 from app.db import db
-from app.services.ssh_service import resolve_ssh_connection_kwargs
+from app.security import redact_secrets
+from app.services.ssh_service import connect_ssh_for_kwargs, resolve_ssh_connection_kwargs
 from app.services.system_monitor import is_demo_mode
 
 if os.name == "posix":
     import fcntl
     import pty
     import termios
+
+_TERMINAL_SEMAPHORE = asyncio.Semaphore(10)
 
 
 def _set_pty_size(fd: int, rows: int, cols: int) -> None:
@@ -37,7 +40,7 @@ def _set_pty_size(fd: int, rows: int, cols: int) -> None:
 
 
 async def _run_asyncssh_pty(websocket: WebSocket, ssh_kwargs: dict[str, Any]) -> None:
-    async with asyncssh.connect(**ssh_kwargs, connect_timeout=8.0) as conn:
+    async with await connect_ssh_for_kwargs(ssh_kwargs) as conn:
         process = await conn.create_process(
             term_type="xterm-256color",
             term_size=(100, 28),
@@ -90,7 +93,7 @@ async def _run_asyncssh_pty(websocket: WebSocket, ssh_kwargs: dict[str, Any]) ->
 
 
 async def _run_safe_local_pty(websocket: WebSocket) -> None:
-    """Safe POSIX PTY using pty.openpty() + subprocess.Popen (never pty.fork in asyncio)."""
+    """Non-blocking POSIX PTY using loop.add_reader + sanitized env (no secret inheritance)."""
     settings = get_settings()
     shell = settings.terminal_shell if Path(settings.terminal_shell).exists() else "/bin/bash"
     if not Path(shell).exists():
@@ -99,30 +102,61 @@ async def _run_safe_local_pty(websocket: WebSocket) -> None:
 
     master_fd, slave_fd = pty.openpty()
     _set_pty_size(master_fd, 28, 100)
-    env = os.environ.copy()
-    env.setdefault("TERM", "xterm-256color")
+    os.set_blocking(master_fd, False)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": cwd,
+        "TERM": "xterm-256color",
+        "LANG": "C.UTF-8",
+    }
 
-    proc = subprocess.Popen(
-        [shell, "-l"],
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        cwd=cwd,
-        env=env,
-        start_new_session=True,
-        close_fds=True,
-    )
-    os.close(slave_fd)
+    proc: subprocess.Popen[bytes] | None = None
     loop = asyncio.get_running_loop()
+    out_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    def _on_pty_read() -> None:
+        try:
+            data = os.read(master_fd, 4096)
+            if data:
+                out_queue.put_nowait(data)
+            else:
+                out_queue.put_nowait(None)
+        except BlockingIOError:
+            return
+        except OSError:
+            out_queue.put_nowait(None)
+
+    try:
+        proc = subprocess.Popen(
+            [shell, "-l"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        try:
+            os.close(slave_fd)
+        except OSError:
+            pass
+
+    if proc is None:
+        os.close(master_fd)
+        return
+
+    loop.add_reader(master_fd, _on_pty_read)
 
     async def pty_to_ws() -> None:
         try:
             while True:
-                data = await loop.run_in_executor(None, os.read, master_fd, 4096)
-                if not data:
+                data = await out_queue.get()
+                if data is None:
                     break
                 await websocket.send_text(data.decode("utf-8", errors="replace"))
-        except OSError:
+        except Exception:
             pass
 
     reader_task = asyncio.create_task(pty_to_ws())
@@ -143,15 +177,26 @@ async def _run_safe_local_pty(websocket: WebSocket) -> None:
     finally:
         reader_task.cancel()
         try:
+            loop.remove_reader(master_fd)
+        except Exception:
+            pass
+        try:
             os.close(master_fd)
         except OSError:
             pass
         if proc.poll() is None:
-            proc.terminate()
             try:
-                proc.wait(timeout=2)
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                proc.terminate()
+            try:
+                await asyncio.to_thread(proc.wait, 2)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                await asyncio.to_thread(proc.wait, 2)
 
 
 def _eval_demo_command(cmd: str) -> str:
@@ -246,28 +291,50 @@ async def handle_terminal_ws(websocket: WebSocket, username: str, profile_id: st
         await websocket.close(code=1008)
         return
 
-    client_ip = websocket.client.host if websocket.client else ""
-    ssh_kwargs = resolve_ssh_connection_kwargs(profile_id)
-    db.record_audit(
-        username,
-        "admin",
-        "terminal_connect",
-        profile_id or "local",
-        "ok",
-        client_ip,
-        {"ssh": bool(ssh_kwargs)},
-    )
+    if _TERMINAL_SEMAPHORE.locked():
+        # Attempt quick acquire
+        try:
+            await asyncio.wait_for(_TERMINAL_SEMAPHORE.acquire(), timeout=0.5)
+        except asyncio.TimeoutError:
+            await websocket.send_text("\r\n[ERR] Troppe sessioni terminali contemporanee aperte.\r\n")
+            await websocket.close(code=1013)
+            return
+    else:
+        await _TERMINAL_SEMAPHORE.acquire()
 
+    client_ip = websocket.client.host if websocket.client else ""
     try:
-        if ssh_kwargs is not None:
-            try:
-                await _run_asyncssh_pty(websocket, ssh_kwargs)
-            except Exception as exc:
-                await websocket.send_text(f"\r\n\x1b[31m[SSH ERRORE] {exc}\x1b[0m\r\n")
-                await websocket.close(code=1011)
-        elif os.name == "posix" and not is_demo_mode():
-            await _run_safe_local_pty(websocket)
-        else:
-            await _run_demo_shell(websocket, profile_id or "Preview")
+        try:
+            ssh_kwargs = resolve_ssh_connection_kwargs(profile_id)
+        except Exception as exc:
+            await websocket.send_text(f"\r\n\x1b[31m[SSH CONFIG ERRORE] {redact_secrets(str(exc))}\x1b[0m\r\n")
+            await websocket.close(code=1011)
+            return
+
+        db.record_audit(
+            username,
+            "admin",
+            "terminal_connect",
+            profile_id or "local",
+            "ok",
+            client_ip,
+            {"ssh": bool(ssh_kwargs)},
+        )
+
+        try:
+            if ssh_kwargs is not None:
+                try:
+                    await _run_asyncssh_pty(websocket, ssh_kwargs)
+                except Exception as exc:
+                    await websocket.send_text(
+                        f"\r\n\x1b[31m[SSH ERRORE] {redact_secrets(str(exc))}\x1b[0m\r\n"
+                    )
+                    await websocket.close(code=1011)
+            elif os.name == "posix" and not is_demo_mode():
+                await _run_safe_local_pty(websocket)
+            else:
+                await _run_demo_shell(websocket, profile_id or "Preview")
+        finally:
+            db.record_audit(username, "admin", "terminal_disconnect", profile_id or "local", "ok", client_ip)
     finally:
-        db.record_audit(username, "admin", "terminal_disconnect", profile_id or "local", "ok", client_ip)
+        _TERMINAL_SEMAPHORE.release()

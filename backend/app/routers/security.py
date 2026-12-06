@@ -1,11 +1,11 @@
-"""Admin security routes: revocable scoped agent tokens and audit logs."""
+"""Admin security routes: revocable scoped agent tokens (with step-up revoke) and audit logs."""
 
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from app.auth import get_current_user
+from app.auth import get_current_user, require_step_up
 from app.db import db
 from app.security import ALL_AGENT_SCOPES, generate_agent_token
 
@@ -15,6 +15,7 @@ router = APIRouter(prefix="/api/security", tags=["security"])
 class CreateTokenRequest(BaseModel):
     name: str = Field(min_length=2, max_length=60)
     scopes: list[str] = Field(min_length=1)
+    allowed_slugs: list[str] = Field(default_factory=list)
     expires_at: str | None = None
 
 
@@ -34,11 +35,21 @@ def create_token(
     request: Request,
     user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    invalid = [s for s in payload.scopes if s not in ALL_AGENT_SCOPES and s != "*"]
+    invalid = [s for s in payload.scopes if s not in ALL_AGENT_SCOPES]
     if invalid:
-        raise HTTPException(status_code=400, detail=f"Scope non validi: {invalid}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Scope non validi o wildcard '*' vietato: {invalid}",
+        )
     raw, tok_hash, prefix = generate_agent_token()
-    meta = db.create_agent_token(payload.name.strip(), tok_hash, prefix, payload.scopes, payload.expires_at)
+    meta = db.create_agent_token(
+        payload.name.strip(),
+        tok_hash,
+        prefix,
+        payload.scopes,
+        payload.expires_at,
+        allowed_slugs=payload.allowed_slugs,
+    )
     db.record_audit(
         user,
         "admin",
@@ -46,12 +57,17 @@ def create_token(
         meta["name"],
         "ok",
         request.client.host if request.client else "",
-        {"scopes": payload.scopes, "token_id": meta["id"]},
+        {"scopes": payload.scopes, "allowed_slugs": payload.allowed_slugs, "token_id": meta["id"]},
     )
     return {"token": raw, "meta": meta}
 
 
-@router.delete("/tokens/{token_id}")
+@router.delete(
+    "/tokens/{token_id}",
+    dependencies=[
+        Depends(require_step_up("token_revoke", lambda r: r.path_params.get("token_id", "*")))
+    ],
+)
 def revoke_token(
     token_id: str,
     request: Request,
@@ -59,7 +75,9 @@ def revoke_token(
 ) -> dict[str, bool]:
     if not db.revoke_agent_token(token_id):
         raise HTTPException(status_code=404, detail="Token non trovato")
-    db.record_audit(user, "admin", "token_revoke", token_id, "ok", request.client.host if request.client else "")
+    db.record_audit(
+        user, "admin", "token_revoke", token_id, "ok", request.client.host if request.client else ""
+    )
     return {"revoked": True}
 
 

@@ -1,7 +1,9 @@
-"""System & workload alerting engine with SQLite persistence and optional Telegram push."""
+"""System & workload alerting engine with SQLite persistence, redaction, and async-safe Telegram push."""
 
 from __future__ import annotations
 
+import logging
+import threading
 import uuid
 from typing import Any
 
@@ -9,9 +11,12 @@ import httpx
 
 from app.config import get_settings
 from app.db import db, utc_now_iso
+from app.security import redact_secrets
 from app.services import docker_service
 from app.services.system_monitor import get_system_snapshot, is_demo_mode
 from app.store import store
+
+logger = logging.getLogger("mi9.alerts")
 
 
 def list_alerts(include_ack: bool = False) -> list[dict[str, Any]]:
@@ -37,42 +42,52 @@ def list_alerts(include_ack: bool = False) -> list[dict[str, Any]]:
     ]
 
 
-def _notify_telegram_sync(title: str, message: str, severity: str) -> None:
+def _notify_telegram_async(title: str, message: str, severity: str) -> None:
     s = get_settings()
-    if not s.alert_telegram_bot_token.strip() or not s.alert_telegram_chat_id.strip():
+    bot_tok = s.alert_telegram_bot_token.strip()
+    chat_id = s.alert_telegram_chat_id.strip()
+    if not bot_tok or not chat_id:
         return
-    try:
-        text = f"[{severity.upper()}] {s.server_name} — {title}\n{message}"
-        httpx.post(
-            f"https://api.telegram.org/bot{s.alert_telegram_bot_token.strip()}/sendMessage",
-            json={"chat_id": s.alert_telegram_chat_id.strip(), "text": text},
-            timeout=4.0,
-        )
-    except Exception:
-        pass
+
+    def _send() -> None:
+        try:
+            text = f"[{severity.upper()}] {s.server_name} — {title}\n{redact_secrets(message)}"
+            resp = httpx.post(
+                f"https://api.telegram.org/bot{bot_tok}/sendMessage",
+                json={"chat_id": chat_id, "text": text},
+                timeout=4.0,
+            )
+            if resp.status_code >= 400:
+                logger.warning("Telegram alert push failed HTTP %s", resp.status_code)
+        except Exception as exc:
+            logger.warning("Telegram alert push error: %s", redact_secrets(str(exc)))
+
+    threading.Thread(target=_send, name="mi9-tg-alert", daemon=True).start()
 
 
 def create_alert(
     severity: str, source: str, title: str, message: str
 ) -> dict[str, Any]:
-    """Create a deduplicated active alert."""
+    """Create a deduplicated active alert with automatic secret redaction."""
     now = utc_now_iso()
+    clean_msg = redact_secrets(message)
+    clean_title = redact_secrets(title)
     with db.connect() as conn:
         existing = conn.execute(
             "SELECT * FROM alerts WHERE source = ? AND title = ? AND acknowledged = 0",
-            (source, title),
+            (source, clean_title),
         ).fetchone()
         if existing:
             conn.execute(
                 "UPDATE alerts SET message = ?, severity = ? WHERE id = ?",
-                (message, severity, existing["id"]),
+                (clean_msg, severity, existing["id"]),
             )
             return {
                 "id": existing["id"],
                 "severity": severity,
                 "source": source,
-                "title": title,
-                "message": message,
+                "title": clean_title,
+                "message": clean_msg,
                 "acknowledged": False,
                 "created_at": existing["created_at"],
                 "acknowledged_at": None,
@@ -82,15 +97,15 @@ def create_alert(
         conn.execute(
             """INSERT INTO alerts (id, severity, source, title, message, acknowledged, created_at)
                VALUES (?, ?, ?, ?, ?, 0, ?)""",
-            (aid, severity, source, title, message, now),
+            (aid, severity, source, clean_title, clean_msg, now),
         )
-    _notify_telegram_sync(title, message, severity)
+    _notify_telegram_async(clean_title, clean_msg, severity)
     return {
         "id": aid,
         "severity": severity,
         "source": source,
-        "title": title,
-        "message": message,
+        "title": clean_title,
+        "message": clean_msg,
         "acknowledged": False,
         "created_at": now,
         "acknowledged_at": None,
@@ -136,7 +151,7 @@ def evaluate_system_alerts() -> list[dict[str, Any]]:
     if not is_demo_mode():
         docker_info = docker_service.list_containers(include_stats=False)
         for c in docker_info.get("containers", []):
-            if c["status"] in {"exited", "dead"} and c["name"] != "web-portfolio-api":
+            if c["status"] in {"exited", "dead"}:
                 generated.append(
                     create_alert("warning", f"docker:{c['name']}", f"Container {c['name']} fermo", f"Stato: {c['state_text']}")
                 )

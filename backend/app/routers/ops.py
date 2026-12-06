@@ -1,13 +1,12 @@
-"""Databases, backups, restore, and Quick Links routes."""
+"""Databases, backups, step-up restore, and Quick Links routes."""
 
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.auth import get_current_user
+from app.auth import get_current_user, require_step_up
 from app.db import db
-from app.security import require_destructive_confirm
 from app.services import backups_db
 
 router = APIRouter(prefix="/api/ops", tags=["ops"])
@@ -43,7 +42,10 @@ def run_backup(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.post("/backups/{job_id}/restore", dependencies=[Depends(require_destructive_confirm)])
+@router.post(
+    "/backups/{job_id}/restore",
+    dependencies=[Depends(require_step_up("backup_restore", lambda r: r.path_params.get("job_id", "*")))],
+)
 def restore_backup(
     job_id: str,
     request: Request,
@@ -60,6 +62,8 @@ def restore_backup(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/links")
@@ -68,7 +72,10 @@ def create_link(
     request: Request,
     user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    link = backups_db.add_quick_link(payload.model_dump())
+    try:
+        link = backups_db.add_quick_link(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.record_audit(user, "admin", "quick_link_create", link["id"], "ok", request.client.host if request.client else "")
     return {"link": link}
 

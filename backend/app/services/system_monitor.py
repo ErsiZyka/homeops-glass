@@ -293,25 +293,86 @@ def _live_snapshot() -> dict[str, Any]:
     }
 
 
-def get_system_snapshot() -> dict[str, Any]:
+_snap_lock = threading.Lock()
+_cached_snapshot: dict[str, Any] | None = None
+_cached_at: float = 0.0
+_last_db_push: float = 0.0
+_collector_stop = threading.Event()
+_collector_thread: threading.Thread | None = None
+
+
+def _collect_and_maybe_persist(force: bool = False, persist_interval_s: float = 20.0) -> dict[str, Any]:
+    global _cached_snapshot, _cached_at, _last_db_push
+    now = time.monotonic()
+    with _snap_lock:
+        if not force and _cached_snapshot is not None and (now - _cached_at) < 2.0:
+            return dict(_cached_snapshot)
     snap = _demo_snapshot() if is_demo_mode() else _live_snapshot()
-    history_point = {
-        "time": snap["timestamp"][11:19],
-        "cpu": snap["cpu"]["usage_percent"],
-        "ram": snap["memory"]["percent"],
-        "igpu": snap["igpu"]["load_percent"],
-        "net_rx": snap["network"]["rx_kbps"],
-        "net_tx": snap["network"]["tx_kbps"],
-        "temp": snap["cpu"]["temp_c"] or 0.0,
-    }
-    store.push_telemetry(history_point)
-    return snap
+    should_push = False
+    with _snap_lock:
+        _cached_snapshot = snap
+        _cached_at = now
+        if force or (now - _last_db_push) >= persist_interval_s:
+            _last_db_push = now
+            should_push = True
+    if should_push:
+        history_point = {
+            "time": snap["timestamp"][11:19],
+            "cpu": snap["cpu"]["usage_percent"],
+            "ram": snap["memory"]["percent"],
+            "igpu": snap["igpu"]["load_percent"],
+            "net_rx": snap["network"]["rx_kbps"],
+            "net_tx": snap["network"]["tx_kbps"],
+            "temp": snap["cpu"]["temp_c"] or 0.0,
+        }
+        try:
+            store.push_telemetry(history_point)
+        except Exception:
+            pass
+    return dict(snap)
+
+
+def _collector_loop() -> None:
+    while not _collector_stop.wait(2.5):
+        try:
+            _collect_and_maybe_persist(force=True, persist_interval_s=20.0)
+        except Exception:
+            pass
+
+
+def start_telemetry_collector() -> None:
+    global _collector_thread
+    with _snap_lock:
+        if _collector_thread is not None and _collector_thread.is_alive():
+            return
+        _collector_stop.clear()
+        _collector_thread = threading.Thread(
+            target=_collector_loop, name="mi9-telemetry", daemon=True
+        )
+        _collector_thread.start()
+
+
+def stop_telemetry_collector() -> None:
+    global _collector_thread, _cached_snapshot, _cached_at, _last_db_push
+    _collector_stop.set()
+    t = _collector_thread
+    if t is not None and t.is_alive():
+        t.join(timeout=2.0)
+    with _snap_lock:
+        _collector_thread = None
+        _cached_snapshot = None
+        _cached_at = 0.0
+        _last_db_push = 0.0
+
+
+def get_system_snapshot(force: bool = False) -> dict[str, Any]:
+    return _collect_and_maybe_persist(force=force, persist_interval_s=20.0)
 
 
 def get_telemetry_history() -> list[dict[str, Any]]:
     history = store.get_telemetry_history()
     if not history:
-        get_system_snapshot()
+        _collect_and_maybe_persist(force=True, persist_interval_s=0.0)
         history = store.get_telemetry_history()
     return history
 

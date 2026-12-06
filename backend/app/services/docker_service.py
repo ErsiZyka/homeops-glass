@@ -1,16 +1,17 @@
-"""Docker container monitoring and lifecycle control (live stats + stateful demo)."""
+"""Docker container management using real Docker Engine SDK with protected container enforcement."""
 
 from __future__ import annotations
 
-import threading
 from concurrent.futures import ThreadPoolExecutor
+import threading
 from typing import Any
 
 import docker
-from docker.errors import DockerException, NotFound
+from docker.errors import DockerException, ImageNotFound, NotFound
 
-from app.config import get_settings
 from app.db import utc_now_iso
+from app.security import PROTECTED_CONTAINERS, redact_secrets
+from app.services.system_monitor import is_demo_mode
 
 _mock_lock = threading.RLock()
 _MOCK_CONTAINERS: list[dict[str, Any]] = [
@@ -40,10 +41,7 @@ _MOCK_CONTAINERS: list[dict[str, Any]] = [
         "cpu_percent": 0.9,
         "mem_mb": 96.4,
         "coolify_managed": True,
-        "logs": [
-            "INF Traefik v3.1 ready",
-            "INF ACME Let's Encrypt certificates valid (78 days left)",
-        ],
+        "logs": ["INF Traefik v3.1 ready"],
     },
     {
         "id": "pg16998a31c3",
@@ -55,10 +53,7 @@ _MOCK_CONTAINERS: list[dict[str, Any]] = [
         "cpu_percent": 1.4,
         "mem_mb": 348.2,
         "coolify_managed": True,
-        "logs": [
-            "LOG database system is ready to accept connections",
-            "LOG checkpoint complete: wrote 42 buffers (0.3%)",
-        ],
+        "logs": ["LOG database system is ready to accept connections"],
     },
     {
         "id": "rd72110b42d4",
@@ -70,10 +65,7 @@ _MOCK_CONTAINERS: list[dict[str, Any]] = [
         "cpu_percent": 0.3,
         "mem_mb": 44.8,
         "coolify_managed": True,
-        "logs": [
-            "* Ready to accept connections tcp",
-            "* Background saving terminated with success",
-        ],
+        "logs": ["* Ready to accept connections tcp"],
     },
     {
         "id": "ol94001c53e5",
@@ -85,11 +77,7 @@ _MOCK_CONTAINERS: list[dict[str, Any]] = [
         "cpu_percent": 3.2,
         "mem_mb": 2680.0,
         "coolify_managed": False,
-        "logs": [
-            "time=2026-12-05T10:12:04Z level=INFO msg=\"Listening on [::]:11434\"",
-            "time=2026-12-05T10:12:05Z level=INFO msg=\"AMD Radeon 760M RDNA3 ROCm / CPU fallback ready\"",
-            "time=2026-12-05T18:40:11Z level=INFO msg=\"Loaded qwen2.5:3b-instruct (2.1 GB)\"",
-        ],
+        "logs": ["time=2026-12-05T10:12:04Z level=INFO msg=\"Listening on [::]:11434\""],
     },
     {
         "id": "tg11022d64f6",
@@ -101,10 +89,7 @@ _MOCK_CONTAINERS: list[dict[str, Any]] = [
         "cpu_percent": 0.4,
         "mem_mb": 68.5,
         "coolify_managed": False,
-        "logs": [
-            "[INFO] Polling Telegram updates...",
-            "[OK] Report giornaliero inviato alle 08:00",
-        ],
+        "logs": ["[INFO] Polling Telegram updates...", "[OK] Heartbeat attivo"],
     },
     {
         "id": "tg33044e7507",
@@ -116,10 +101,7 @@ _MOCK_CONTAINERS: list[dict[str, Any]] = [
         "cpu_percent": 0.5,
         "mem_mb": 84.0,
         "coolify_managed": False,
-        "logs": [
-            "[INFO] Collegato a Ollama http://host.docker.internal:11434",
-            "[INFO] Pronto per comandi /ask",
-        ],
+        "logs": ["[INFO] Collegato a Ollama http://host.docker.internal:11434"],
     },
     {
         "id": "wb55066f8618",
@@ -131,17 +113,13 @@ _MOCK_CONTAINERS: list[dict[str, Any]] = [
         "cpu_percent": 0.0,
         "mem_mb": 0.0,
         "coolify_managed": True,
-        "logs": [
-            "INFO Uvicorn running on http://0.0.0.0:3000",
-            "INFO Shutting down gracefully (manual stop)",
-        ],
+        "logs": ["INFO Uvicorn running on http://0.0.0.0:3000"],
     },
 ]
 
 
 def _get_docker_client() -> docker.DockerClient | None:
-    settings = get_settings()
-    if settings.demo_mode == "true":
+    if is_demo_mode():
         return None
     try:
         client = docker.from_env(timeout=2)
@@ -187,17 +165,29 @@ def _read_container_stats(container: Any) -> tuple[float | None, float | None]:
             if system_delta > 0 and cpu_delta >= 0
             else 0.0
         )
-        mem_usage = stats.get("memory_stats", {}).get("usage", 0)
+        mem_stats = stats.get("memory_stats", {})
+        mem_cache = (mem_stats.get("stats") or {}).get("cache", 0) or (mem_stats.get("stats") or {}).get("inactive_file", 0)
+        mem_usage = max(0, int(mem_stats.get("usage", 0)) - int(mem_cache))
         mem_mb = round(mem_usage / (1024 * 1024), 1)
         return cpu_pct, mem_mb
     except Exception:
         return None, None
 
 
+def _safe_image_tag(container: Any, attrs: dict[str, Any]) -> str:
+    try:
+        tags = container.image.tags
+        if tags:
+            return str(tags[0])
+    except (ImageNotFound, DockerException, Exception):
+        pass
+    return str(attrs.get("Config", {}).get("Image") or "unknown")
+
+
 def list_containers(include_stats: bool = True) -> dict[str, Any]:
     client = _get_docker_client()
     if client is None:
-        if get_settings().demo_mode == "false":
+        if not is_demo_mode():
             return {"mode": "error", "error": "Docker daemon non raggiungibile", "containers": []}
         with _mock_lock:
             items = [{k: v for k, v in c.items() if k != "logs"} for c in _MOCK_CONTAINERS]
@@ -222,18 +212,21 @@ def list_containers(include_stats: bool = True) -> dict[str, Any]:
             labels = c.labels or {}
             ports = _format_ports(attrs.get("NetworkSettings", {}).get("Ports"))
             coolify_managed = any(k.startswith("coolify") for k in labels)
+            mi9_managed = labels.get("mi9.managed") == "true"
             cpu_pct, mem_mb = stats_map.get(c.short_id, (None, None))
             containers.append(
                 {
                     "id": c.short_id,
                     "name": c.name,
-                    "image": c.image.tags[0] if c.image.tags else (attrs.get("Config", {}).get("Image") or "unknown"),
+                    "image": _safe_image_tag(c, attrs),
                     "status": c.status,
                     "state_text": state.get("Status", c.status),
                     "ports": ports,
                     "cpu_percent": cpu_pct,
                     "mem_mb": mem_mb,
                     "coolify_managed": coolify_managed,
+                    "mi9_managed": mi9_managed,
+                    "protected": c.name in PROTECTED_CONTAINERS,
                 }
             )
         containers.sort(key=lambda x: (x["status"] != "running", x["name"]))
@@ -244,17 +237,42 @@ def list_containers(include_stats: bool = True) -> dict[str, Any]:
         client.close()
 
 
-def container_action(container_id: str, action: str) -> dict[str, Any]:
+def is_protected_container(container_id: str) -> bool:
+    """Resolve container id or name and return True if it matches PROTECTED_CONTAINERS."""
+    if container_id in PROTECTED_CONTAINERS:
+        return True
+    client = _get_docker_client()
+    if client is None:
+        with _mock_lock:
+            return any(
+                (c["id"] == container_id or c["name"] == container_id)
+                and c["name"] in PROTECTED_CONTAINERS
+                for c in _MOCK_CONTAINERS
+            )
+    try:
+        container = client.containers.get(container_id)
+        return container.name in PROTECTED_CONTAINERS
+    except Exception:
+        return False
+    finally:
+        client.close()
+
+
+def container_action(container_id: str, action: str, is_agent: bool = False) -> dict[str, Any]:
     if action not in {"start", "stop", "restart"}:
         raise ValueError(f"Azione non valida: {action}")
+    if is_agent and container_id in PROTECTED_CONTAINERS:
+        raise PermissionError(f"Container protetto non accessibile agli agenti: {container_id}")
 
     client = _get_docker_client()
     if client is None:
-        if get_settings().demo_mode == "false":
+        if not is_demo_mode():
             raise RuntimeError("Docker daemon non raggiungibile")
         with _mock_lock:
             for c in _MOCK_CONTAINERS:
                 if c["id"] == container_id or c["name"] == container_id:
+                    if is_agent and (c["name"] in PROTECTED_CONTAINERS):
+                        raise PermissionError(f"Container protetto non controllabile dagli agenti: {c['name']}")
                     ts = utc_now_iso()
                     if action == "start":
                         c["status"] = "running"
@@ -274,11 +292,18 @@ def container_action(container_id: str, action: str) -> dict[str, Any]:
                         c["cpu_percent"] = 1.1
                         c["mem_mb"] = max(c["mem_mb"], 96.0)
                         c["logs"].append(f"[{ts}] Container riavviato manualmente da dashboard")
+                    c["logs"] = c["logs"][-200:]
                     return {"ok": True, "mode": "demo", "container": {k: v for k, v in c.items() if k != "logs"}}
             raise KeyError(f"Container non trovato: {container_id}")
 
     try:
         container = client.containers.get(container_id)
+        if is_agent:
+            labels = container.labels or {}
+            if container.name in PROTECTED_CONTAINERS or labels.get("mi9.managed") != "true":
+                raise PermissionError(
+                    f"Agente non autorizzato su container '{container.name}' (richiede label mi9.managed=true)"
+                )
         if action == "start":
             container.start()
         elif action == "stop":
@@ -301,26 +326,34 @@ def container_action(container_id: str, action: str) -> dict[str, Any]:
         client.close()
 
 
-def get_container_logs(container_id: str, tail: int = 120) -> dict[str, Any]:
+def get_container_logs(container_id: str, tail: int = 120, is_agent: bool = False) -> dict[str, Any]:
+    if is_agent and container_id in PROTECTED_CONTAINERS:
+        raise PermissionError(f"Log container protetto non accessibili agli agenti: {container_id}")
     client = _get_docker_client()
     if client is None:
-        if get_settings().demo_mode == "false":
+        if not is_demo_mode():
             raise RuntimeError("Docker daemon non raggiungibile")
         with _mock_lock:
             for c in _MOCK_CONTAINERS:
                 if c["id"] == container_id or c["name"] == container_id:
+                    if is_agent and c["name"] in PROTECTED_CONTAINERS:
+                        raise PermissionError(f"Log container protetto non accessibili agli agenti: {c['name']}")
                     return {
                         "id": c["id"],
                         "name": c["name"],
                         "mode": "demo",
-                        "lines": c["logs"][-tail:],
+                        "lines": [redact_secrets(l) for l in c["logs"][-tail:]],
                     }
             raise KeyError(f"Container non trovato: {container_id}")
 
     try:
         container = client.containers.get(container_id)
+        if is_agent:
+            labels = container.labels or {}
+            if container.name in PROTECTED_CONTAINERS or labels.get("mi9.managed") != "true":
+                raise PermissionError(f"Log container '{container.name}' non accessibili a token agente")
         raw = container.logs(tail=tail, timestamps=False).decode("utf-8", errors="replace")
-        lines = [line for line in raw.splitlines() if line.strip()]
+        lines = [redact_secrets(line) for line in raw.splitlines() if line.strip()]
         return {
             "id": container.short_id,
             "name": container.name,

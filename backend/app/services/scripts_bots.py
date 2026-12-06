@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from pathlib import Path
 import uuid
 from typing import Any
+
+from apscheduler.triggers.cron import CronTrigger
 
 from app.db import db, utc_now_iso
 from app.services import docker_service, orchestrator, processes_service
@@ -17,13 +21,20 @@ def list_workloads() -> list[dict[str, Any]]:
 
 
 def create_workload(payload: dict[str, Any]) -> dict[str, Any]:
+    cron_expr = (payload.get("schedule_cron") or "").strip()
+    if cron_expr:
+        try:
+            CronTrigger.from_crontab(cron_expr)
+        except ValueError as exc:
+            raise ValueError(f"Espressione cron non valida: {cron_expr}") from exc
+
     wid = f"wl-{uuid.uuid4().hex[:8]}"
     now = utc_now_iso()
     logs = [f"[{now}] Servizio registrato nella dashboard"]
     with db.connect() as conn:
         conn.execute(
-            """INSERT INTO workloads (id, name, category, runtime, target, schedule, schedule_cron, description, status, last_run, auto_restart, pid, last_exit_code, env_encrypted, resource_limits_json, logs_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', NULL, ?, NULL, NULL, '', ?, ?)""",
+            """INSERT INTO workloads (id, name, category, runtime, target, schedule, schedule_cron, description, status, desired_state, last_run, auto_restart, pid, last_exit_code, env_encrypted, resource_limits_json, logs_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', 'stopped', NULL, ?, NULL, NULL, '', ?, ?)""",
             (
                 wid,
                 payload["name"].strip(),
@@ -31,7 +42,7 @@ def create_workload(payload: dict[str, Any]) -> dict[str, Any]:
                 payload["runtime"],
                 payload["target"].strip(),
                 (payload.get("schedule") or "Manuale").strip(),
-                (payload.get("schedule_cron") or "").strip(),
+                cron_expr,
                 (payload.get("description") or "").strip(),
                 1 if payload.get("auto_restart", False) else 0,
                 json.dumps(payload.get("resource_limits") or {}),
@@ -65,28 +76,36 @@ async def perform_action(workload_id: str, action: str) -> dict[str, Any]:
     extra_logs: list[str] = []
     next_status = target_item["status"]
 
-    if not demo and target_item["runtime"] == "docker" and action in {"start", "stop", "restart"}:
-        docker_service.container_action(target_item["target"], action)
+    if target_item["runtime"] == "docker":
+        if action == "run":
+            raise ValueError("Azione 'run' non applicabile a container Docker (usa start/restart)")
+        await asyncio.to_thread(docker_service.container_action, target_item["target"], action)
         next_status = "stopped" if action == "stop" else "running"
         extra_logs.append(f"[{now}] Docker action '{action}' eseguita su {target_item['target']}")
-    elif not demo and target_item["runtime"] == "systemd" and action in {"start", "stop", "restart"}:
+    elif target_item["runtime"] == "systemd":
+        if action == "run":
+            raise ValueError("Azione 'run' non applicabile a servizi systemd (usa start/restart)")
         await processes_service.control_systemd_service(target_item["target"], action)
         next_status = "stopped" if action == "stop" else "running"
         extra_logs.append(f"[{now}] systemd {action} eseguito su {target_item['target']}")
     elif target_item["runtime"] == "script":
         if action == "stop":
-            orchestrator.stop_background_script(workload_id)
+            await asyncio.to_thread(orchestrator.stop_background_script, workload_id)
             next_status = "stopped"
             extra_logs.append(f"[{now}] Script '{target_item['name']}' fermato.")
         else:
-            # Attempt real persistent background execution if the file exists, else demo preview if in demo mode
             try:
                 if action == "restart":
-                    orchestrator.stop_background_script(workload_id)
-                pid = orchestrator.start_background_script(
+                    await asyncio.to_thread(orchestrator.stop_background_script, workload_id)
+                argv, cwd = orchestrator._build_restart_args(workload_id, target_item["target"])
+                await asyncio.to_thread(
+                    orchestrator.start_background_script,
                     workload_id,
                     target_item["target"],
-                    resource_limits=target_item.get("resource_limits"),
+                    None,
+                    target_item.get("resource_limits"),
+                    argv,
+                    cwd,
                 )
                 return next(w for w in list_workloads() if w["id"] == workload_id)
             except FileNotFoundError:
@@ -95,12 +114,10 @@ async def perform_action(workload_id: str, action: str) -> dict[str, Any]:
                 next_status = "running" if action in {"start", "restart"} else "idle"
                 extra_logs.append(f"[{now}] Preview: esecuzione '{target_item['target']}' ({action})")
     else:
-        if action == "stop":
-            next_status = "stopped"
-            extra_logs.append(f"[{now}] Servizio '{target_item['name']}' fermato.")
-        else:
-            next_status = "running"
-            extra_logs.append(f"[{now}] Servizio '{target_item['name']}' -> {action}.")
+        if not demo:
+            raise ValueError(f"Runtime non supportato: {target_item['runtime']}")
+        next_status = "stopped" if action == "stop" else "running"
+        extra_logs.append(f"[{now}] Servizio '{target_item['name']}' -> {action}.")
 
     updated_logs = (target_item.get("logs", []) + extra_logs)[-80:]
     with db.connect() as conn:
@@ -116,7 +133,6 @@ async def get_logs(workload_id: str) -> dict[str, Any]:
     if item is None:
         raise KeyError(f"Workload non trovato: {workload_id}")
 
-    # Real logs per runtime
     if item["runtime"] == "docker":
         try:
             dlogs = docker_service.get_container_logs(item["target"], tail=120)

@@ -2,7 +2,10 @@
 
 from functools import lru_cache
 from pathlib import Path
+import platform
+import re
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -54,12 +57,23 @@ class Settings(BaseSettings):
     static_dir: str = ""
     cookie_secure: bool = False
     dashboard_port: int = 8088
+    max_upload_mb: int = 50
+    enable_bootstrap_agent_key: bool = True
+    allowed_systemd_units: str = "mi9-*.service,ollama.service"
 
     model_config = SettingsConfigDict(
         env_file=_resolve_env_file(),
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def is_live_mode(self) -> bool:
+        if self.demo_mode == "false":
+            return True
+        if self.demo_mode == "true":
+            return False
+        return platform.system().lower() == "linux"
 
     @property
     def is_default_password(self) -> bool:
@@ -70,19 +84,27 @@ class Settings(BaseSettings):
         return default_pw or default_secret or default_agent
 
     def validate_production_security(self) -> None:
-        """Fail closed when DEMO_MODE=false and insecure default secrets remain."""
-        if self.demo_mode != "false":
+        """Fail closed in live mode when insecure default secrets or invalid URLs remain."""
+        if not self.is_live_mode:
             return
         problems: list[str] = []
         if not self.admin_password_hash.strip() and self.admin_password == "changeme-mi9":
             problems.append("ADMIN_PASSWORD / ADMIN_PASSWORD_HASH usa ancora il valore predefinito")
         if self.secret_key.startswith("change-this-") or len(self.secret_key) < 24:
             problems.append("SECRET_KEY non valido o predefinito (minimo 24 caratteri casuali)")
-        if self.agent_api_key == "changeme-agent-key":
+        if self.agent_api_key == "changeme-agent-key" and self.enable_bootstrap_agent_key:
             problems.append("AGENT_API_KEY usa ancora il valore predefinito")
+        for label, raw_url in (("OLLAMA_URL", self.ollama_url), ("COOLIFY_URL", self.coolify_url)):
+            if raw_url.strip():
+                parsed = urlparse(raw_url.strip())
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                    problems.append(f"{label} deve essere un URL http/https valido")
+        if self.alert_telegram_bot_token.strip():
+            if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", self.alert_telegram_bot_token.strip()):
+                problems.append("ALERT_TELEGRAM_BOT_TOKEN non ha un formato valido")
         if problems:
             raise RuntimeError(
-                "Avvio bloccato in modalità produzione (DEMO_MODE=false): " + "; ".join(problems)
+                "Avvio bloccato in modalità produzione/live: " + "; ".join(problems)
             )
 
     @property
@@ -124,6 +146,16 @@ class Settings(BaseSettings):
         except OSError:
             pass
         return [proj.resolve(), backups_dir]
+
+    @property
+    def resolved_agent_file_roots(self) -> list[Path]:
+        """File manager roots permitted to AI agents (excludes backups and system dirs)."""
+        proj = self.resolved_projects_dir
+        try:
+            proj.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return [proj.resolve()]
 
 
 @lru_cache

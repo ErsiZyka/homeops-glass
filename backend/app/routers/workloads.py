@@ -35,7 +35,10 @@ def create_workload(
     request: Request,
     user: str = Depends(get_current_user),
 ) -> dict[str, Any]:
-    wl = scripts_bots.create_workload(payload.model_dump())
+    try:
+        wl = scripts_bots.create_workload(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.record_audit(user, "admin", "workload_create", wl["id"], "ok", request.client.host if request.client else "")
     return {"workload": wl}
 
@@ -72,7 +75,7 @@ async def control_workload(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/{workload_id}/logs")

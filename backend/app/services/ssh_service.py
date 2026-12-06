@@ -1,4 +1,4 @@
-"""Encrypted SSH profile registry and asyncssh command/session helpers."""
+"""Encrypted SSH profile registry, TOFU/strict known_hosts pinning, and asyncssh helpers."""
 
 from __future__ import annotations
 
@@ -8,9 +8,36 @@ from typing import Any
 
 import asyncssh
 
-from app.config import get_settings
+from app.config import PROJECT_ROOT, get_settings
 from app.db import db, utc_now_iso
 from app.security import decrypt_secret_dict, encrypt_secret_dict
+
+
+def _ssh_keys_root() -> Path:
+    root = (PROJECT_ROOT / "ssh").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _managed_known_hosts_path() -> Path:
+    settings = get_settings()
+    if settings.ssh_known_hosts.strip():
+        return Path(settings.ssh_known_hosts.strip())
+    kh = settings.resolved_data_dir / "known_hosts"
+    kh.parent.mkdir(parents=True, exist_ok=True)
+    if not kh.exists():
+        kh.touch()
+    return kh
+
+
+def _validate_ssh_key_path(raw_path: str) -> str:
+    p = Path(raw_path.strip()).resolve()
+    allowed_roots = [_ssh_keys_root(), Path("/app/ssh").resolve()]
+    if not any(p.is_relative_to(root) for root in allowed_roots):
+        raise PermissionError(f"Percorso chiave SSH consentito solo in ssh/ ({raw_path})")
+    if not p.is_file():
+        raise FileNotFoundError(f"Chiave SSH non trovata: {raw_path}")
+    return str(p)
 
 
 def list_ssh_profiles() -> list[dict[str, Any]]:
@@ -50,6 +77,10 @@ def list_ssh_profiles() -> list[dict[str, Any]]:
 
 
 def create_ssh_profile(payload: dict[str, Any]) -> dict[str, Any]:
+    auth_type = payload.get("auth_type", "key_path")
+    if auth_type == "key_path" and payload.get("secret"):
+        _validate_ssh_key_path(str(payload["secret"]))
+
     pid = f"ssh-{uuid.uuid4().hex[:8]}"
     now = utc_now_iso()
     secret_payload = {}
@@ -69,7 +100,7 @@ def create_ssh_profile(payload: dict[str, Any]) -> dict[str, Any]:
                 payload["host"].strip(),
                 int(payload.get("port", 22)),
                 payload["username"].strip(),
-                payload.get("auth_type", "key_path"),
+                auth_type,
                 enc,
                 payload.get("known_hosts_policy", "tofu"),
                 now,
@@ -86,6 +117,19 @@ def delete_ssh_profile(profile_id: str) -> bool:
         return cur.rowcount > 0
 
 
+async def _ensure_tofu_host_key(host: str, port: int, kh_path: Path) -> None:
+    """Pin server host key on first connect (TOFU) if not yet recorded in known_hosts."""
+    key_label = f"[{host}]:{port}" if port != 22 else host
+    existing_lines = kh_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    if any(line.startswith(f"{key_label} ") or line.startswith(f"{host} ") for line in existing_lines):
+        return
+    server_key = await asyncssh.get_server_host_key(host, port=port)
+    if server_key is not None:
+        exported = server_key.export_public_key("openssh").decode("ascii").strip()
+        with open(kh_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{key_label} {exported}\n")
+
+
 def resolve_ssh_connection_kwargs(profile_id: str | None) -> dict[str, Any] | None:
     settings = get_settings()
     if profile_id == "env-host" or (
@@ -93,11 +137,13 @@ def resolve_ssh_connection_kwargs(profile_id: str | None) -> dict[str, Any] | No
     ):
         if not settings.ssh_host.strip():
             return None
+        kh_path = _managed_known_hosts_path()
         kwargs: dict[str, Any] = {
             "host": settings.ssh_host.strip(),
             "port": settings.ssh_port,
             "username": settings.ssh_user.strip() or "ubuntu",
-            "known_hosts": settings.ssh_known_hosts or None,
+            "known_hosts": str(kh_path),
+            "_policy": "strict" if settings.ssh_known_hosts.strip() else "tofu",
         }
         if settings.ssh_key_path.strip() and Path(settings.ssh_key_path).exists():
             kwargs["client_keys"] = [settings.ssh_key_path.strip()]
@@ -112,17 +158,19 @@ def resolve_ssh_connection_kwargs(profile_id: str | None) -> dict[str, Any] | No
         return None
 
     secrets = decrypt_secret_dict(row["secret_encrypted"])
+    kh_path = _managed_known_hosts_path()
     kwargs = {
         "host": row["host"],
         "port": int(row["port"]),
         "username": row["username"],
-        "known_hosts": settings.ssh_known_hosts or None,
+        "known_hosts": str(kh_path),
+        "_policy": row["known_hosts_policy"] or "tofu",
     }
     auth_type = row["auth_type"]
     secret_val = secrets.get("secret", "")
     passphrase = secrets.get("passphrase") or None
     if auth_type == "key_path" and secret_val:
-        kwargs["client_keys"] = [secret_val]
+        kwargs["client_keys"] = [_validate_ssh_key_path(secret_val)]
         if passphrase:
             kwargs["passphrase"] = passphrase
     elif auth_type == "private_key" and secret_val:
@@ -132,11 +180,21 @@ def resolve_ssh_connection_kwargs(profile_id: str | None) -> dict[str, Any] | No
     return kwargs
 
 
+async def connect_ssh_for_kwargs(raw_kwargs: dict[str, Any]) -> asyncssh.SSHClientConnection:
+    kwargs = dict(raw_kwargs)
+    policy = kwargs.pop("_policy", "tofu")
+    kh_file = Path(str(kwargs["known_hosts"]))
+    if policy == "tofu":
+        await _ensure_tofu_host_key(str(kwargs["host"]), int(kwargs["port"]), kh_file)
+    return await asyncssh.connect(**kwargs, connect_timeout=6.0)
+
+
 async def exec_ssh_command(command: str, profile_id: str | None = None, timeout: float = 15.0) -> tuple[int, str, str]:
-    """Run a non-interactive command on the MI9 Ubuntu host via asyncssh."""
+    """Run a non-interactive command on the MI9 Ubuntu host via asyncssh with host key verification."""
     kwargs = resolve_ssh_connection_kwargs(profile_id)
     if kwargs is None:
         raise RuntimeError("Nessun profilo SSH configurato per connettersi all'host")
-    async with asyncssh.connect(**kwargs, connect_timeout=5.0) as conn:
+    async with await connect_ssh_for_kwargs(kwargs) as conn:
         res = await conn.run(command, timeout=timeout)
-        return res.exit_status or 0, (res.stdout or ""), (res.stderr or "")
+        rc = res.exit_status if res.exit_status is not None else -1
+        return rc, (res.stdout or ""), (res.stderr or "")

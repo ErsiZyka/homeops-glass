@@ -1,13 +1,12 @@
-"""Platform info, snapshot, and restore routes."""
+"""Platform info, snapshot, and step-up restore routes."""
 
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from app.auth import get_current_user
+from app.auth import get_current_user, require_step_up
 from app.db import db
-from app.security import require_destructive_confirm
 from app.services import platform_ops
 
 router = APIRouter(prefix="/api/platform", tags=["platform"])
@@ -24,12 +23,18 @@ def platform_info(_: str = Depends(get_current_user)) -> dict[str, Any]:
 
 @router.post("/snapshot")
 def create_snapshot(request: Request, user: str = Depends(get_current_user)) -> dict[str, Any]:
-    res = platform_ops.create_snapshot()
-    db.record_audit(user, "admin", "platform_snapshot", res["name"], "ok", request.client.host if request.client else "")
-    return res
+    try:
+        res = platform_ops.create_snapshot()
+        db.record_audit(user, "admin", "platform_snapshot", res["name"], "ok", request.client.host if request.client else "")
+        return res
+    except RuntimeError as exc:
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
 
 
-@router.post("/restore", dependencies=[Depends(require_destructive_confirm)])
+@router.post(
+    "/restore",
+    dependencies=[Depends(require_step_up("platform_restore", lambda _: "*"))],
+)
 def restore_snapshot(
     payload: RestoreSnapshotRequest,
     request: Request,
@@ -41,3 +46,5 @@ def restore_snapshot(
         return res
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

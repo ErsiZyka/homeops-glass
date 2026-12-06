@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { apiFetch, buildWsUrl, setUnauthorizedHandler } from "./lib/api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { apiFetch, buildWsUrl, requestWsTicket, setUnauthorizedHandler } from "./lib/api";
 import { Layout } from "./components/Layout";
 import { LoginPage } from "./components/LoginPage";
 import { CommandPalette, type CommandAction } from "./components/CommandPalette";
@@ -28,6 +28,26 @@ import type {
   TelemetryPoint,
   Workload,
 } from "./types";
+
+const VALID_TABS: Set<TabId> = new Set([
+  "overview",
+  "terminal",
+  "files",
+  "processes",
+  "coolify",
+  "docker",
+  "workloads",
+  "ai",
+  "ops",
+  "security",
+  "hardware",
+]);
+
+function readTabFromHash(): TabId {
+  if (typeof window === "undefined") return "overview";
+  const h = window.location.hash.replace(/^#\/?/, "").trim() as TabId;
+  return VALID_TABS.has(h) ? h : "overview";
+}
 
 function AmbientBackdrop() {
   return (
@@ -60,10 +80,12 @@ function AmbientBackdrop() {
 export function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [activeTab, setActiveTab] = useState<TabId>("overview");
+  const [activeTab, setActiveTabState] = useState<TabId>(() => readTabFromHash());
+  const [terminalOpened, setTerminalOpened] = useState(() => readTabFromHash() === "terminal");
   const [cmdOpen, setCmdOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [toast, setToast] = useState("");
+  const [loadError, setLoadError] = useState("");
 
   const [snapshot, setSnapshot] = useState<SystemSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
@@ -81,11 +103,41 @@ export function App() {
     refresh?: () => void;
   }>({ open: false, title: "", lines: [] });
 
+  const toastTimerRef = useRef<number | null>(null);
+
   const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast(msg);
-    setTimeout(() => {
-      setToast((prev) => (prev === msg ? "" : prev));
-    }, 2600);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast("");
+      toastTimerRef.current = null;
+    }, 3800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const setActiveTab = useCallback((tab: TabId) => {
+    setActiveTabState(tab);
+    if (tab === "terminal") setTerminalOpened(true);
+    if (typeof window !== "undefined" && window.location.hash !== `#/${tab}`) {
+      window.location.hash = `#/${tab}`;
+    }
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => {
+      const next = readTabFromHash();
+      setActiveTabState(next);
+      if (next === "terminal") setTerminalOpened(true);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
   useEffect(() => {
@@ -99,7 +151,8 @@ export function App() {
   }, []);
 
   const loadInitialData = useCallback(async () => {
-    const [snap, hist, dockerRes, wlRes, opsRes, coolRes, aiRes, alertRes] = await Promise.all([
+    setLoadError("");
+    const results = await Promise.allSettled([
       apiFetch<SystemSnapshot>("/api/system/overview"),
       apiFetch<{ points: TelemetryPoint[] }>("/api/system/history"),
       apiFetch<{ containers: DockerContainer[] }>("/api/docker/containers"),
@@ -109,70 +162,111 @@ export function App() {
       apiFetch<AiStatus>("/api/ai/status"),
       apiFetch<{ alerts: AlertItem[] }>("/api/alerts"),
     ]);
-    setSnapshot(snap);
-    setHistory(hist.points);
-    setContainers(dockerRes.containers);
-    setWorkloads(wlRes.workloads);
-    setOps(opsRes);
-    setCoolify(coolRes);
-    setAiStatus(aiRes);
-    setAlerts(alertRes.alerts);
+
+    const errors: string[] = [];
+    if (results[0].status === "fulfilled") setSnapshot(results[0].value);
+    else errors.push("telemetria");
+
+    if (results[1].status === "fulfilled") setHistory(results[1].value.points);
+    if (results[2].status === "fulfilled") setContainers(results[2].value.containers);
+    if (results[3].status === "fulfilled") setWorkloads(results[3].value.workloads);
+    if (results[4].status === "fulfilled") setOps(results[4].value);
+    else errors.push("storage/backup");
+
+    if (results[5].status === "fulfilled") setCoolify(results[5].value);
+    if (results[6].status === "fulfilled") setAiStatus(results[6].value);
+    if (results[7].status === "fulfilled") setAlerts(results[7].value.alerts);
+
+    if (errors.length > 0) {
+      setLoadError(`Alcune sezioni non hanno risposto (${errors.join(", ")}).`);
+    }
   }, []);
 
   useEffect(() => {
     if (!session) return;
-    loadInitialData().catch(() => {});
+    void loadInitialData();
 
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
-    let pollTimer: number | null = null;
     let cancelled = false;
+    let attempt = 0;
 
-    const connectWs = () => {
-      if (cancelled) return;
+    const connectWs = async () => {
+      if (cancelled || document.hidden) return;
       try {
-        ws = new WebSocket(buildWsUrl("/ws/telemetry"));
-        ws.onmessage = (ev) => {
-          const snap = JSON.parse(ev.data) as SystemSnapshot;
-          setSnapshot(snap);
-          setHistory((prev) => {
-            const next = [
-              ...prev,
-              {
-                time: snap.timestamp.slice(11, 19),
-                cpu: snap.cpu.usage_percent,
-                ram: snap.memory.percent,
-                igpu: snap.igpu.load_percent,
-                net_rx: snap.network.rx_kbps,
-                net_tx: snap.network.tx_kbps,
-                temp: snap.cpu.temp_c || 0,
-              },
-            ];
-            return next.slice(-40);
-          });
+        const ticket = await requestWsTicket("telemetry");
+        if (cancelled || document.hidden) return;
+        ws = new WebSocket(buildWsUrl(`/ws/telemetry?ticket=${encodeURIComponent(ticket)}`));
+        ws.onopen = () => {
+          attempt = 0;
         };
-        ws.onclose = () => {
-          if (!cancelled) {
-            retryTimer = window.setTimeout(connectWs, 4000);
+        ws.onmessage = (ev) => {
+          try {
+            const snap = JSON.parse(ev.data) as SystemSnapshot;
+            setSnapshot(snap);
+            setHistory((prev) => {
+              const next = [
+                ...prev,
+                {
+                  time: snap.timestamp.slice(11, 19),
+                  cpu: snap.cpu.usage_percent,
+                  ram: snap.memory.percent,
+                  igpu: snap.igpu.load_percent,
+                  net_rx: snap.network.rx_kbps,
+                  net_tx: snap.network.tx_kbps,
+                  temp: snap.cpu.temp_c || 0,
+                },
+              ];
+              return next.slice(-40);
+            });
+          } catch {
+            // ignore malformed frame
+          }
+        };
+        ws.onclose = (ev) => {
+          if (cancelled) return;
+          if (ev.code === 1008) {
+            setSession(null);
+            return;
+          }
+          if (!document.hidden) {
+            attempt = Math.min(attempt + 1, 4);
+            const delay = Math.min(30000, 4000 * 2 ** (attempt - 1));
+            retryTimer = window.setTimeout(() => void connectWs(), delay);
           }
         };
         ws.onerror = () => {
           ws?.close();
         };
       } catch {
-        if (!pollTimer) {
-          pollTimer = window.setInterval(() => {
-            apiFetch<SystemSnapshot>("/api/system/overview").then(setSnapshot).catch(() => {});
-          }, 3000);
+        if (!cancelled && !document.hidden) {
+          attempt = Math.min(attempt + 1, 4);
+          const delay = Math.min(30000, 4000 * 2 ** (attempt - 1));
+          retryTimer = window.setTimeout(() => void connectWs(), delay);
         }
       }
     };
 
-    connectWs();
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        ws?.close();
+        ws = null;
+      } else if (!ws || ws.readyState === WebSocket.CLOSED) {
+        void connectWs();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    void connectWs();
+
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       if (retryTimer) clearTimeout(retryTimer);
-      if (pollTimer) clearInterval(pollTimer);
       ws?.close();
     };
   }, [session, loadInitialData]);
@@ -192,30 +286,42 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  async function handleContainerAction(id: string, action: "start" | "stop" | "restart") {
+  async function handleContainerAction(
+    id: string,
+    action: "start" | "stop" | "restart",
+    stepUpToken?: string
+  ) {
     try {
-      await apiFetch(`/api/docker/containers/${id}/${action}`, { method: "POST" });
+      await apiFetch(`/api/docker/containers/${id}/${action}`, {
+        method: "POST",
+        stepUpToken,
+      });
       showToast(`Container: ${action}`);
       const res = await apiFetch<{ containers: DockerContainer[] }>("/api/docker/containers");
       setContainers(res.containers);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Errore container");
+      throw err;
     }
   }
 
   async function openContainerLogs(id: string) {
     const fetchLogs = async () => {
-      const res = await apiFetch<{ name: string; lines: string[] }>(
-        `/api/docker/containers/${id}/logs`
-      );
-      setDrawer({
-        open: true,
-        title: res.name,
-        lines: res.lines,
-        refresh: () => fetchLogs(),
-      });
+      try {
+        const res = await apiFetch<{ name: string; lines: string[] }>(
+          `/api/docker/containers/${id}/logs`
+        );
+        setDrawer({
+          open: true,
+          title: res.name,
+          lines: res.lines,
+          refresh: () => void fetchLogs(),
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Impossibile leggere i log");
+      }
     };
-    fetchLogs().catch(() => showToast("Impossibile leggere i log"));
+    await fetchLogs();
   }
 
   async function handleWorkloadAction(
@@ -234,17 +340,21 @@ export function App() {
 
   async function openWorkloadLogs(id: string) {
     const fetchLogs = async () => {
-      const res = await apiFetch<{ name: string; lines: string[] }>(
-        `/api/workloads/${id}/logs`
-      );
-      setDrawer({
-        open: true,
-        title: res.name,
-        lines: res.lines,
-        refresh: () => fetchLogs(),
-      });
+      try {
+        const res = await apiFetch<{ name: string; lines: string[] }>(
+          `/api/workloads/${id}/logs`
+        );
+        setDrawer({
+          open: true,
+          title: res.name,
+          lines: res.lines,
+          refresh: () => void fetchLogs(),
+        });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Impossibile leggere i log");
+      }
     };
-    fetchLogs().catch(() => showToast("Impossibile leggere i log"));
+    await fetchLogs();
   }
 
   async function handleCreateWorkload(payload: {
@@ -258,40 +368,54 @@ export function App() {
     resource_limits: { mem_mb?: number };
     description: string;
   }) {
-    await apiFetch("/api/workloads", { method: "POST", body: JSON.stringify(payload) });
-    showToast("Servizio aggiunto");
-    const res = await apiFetch<{ workloads: Workload[] }>("/api/workloads");
-    setWorkloads(res.workloads);
+    try {
+      await apiFetch("/api/workloads", { method: "POST", body: JSON.stringify(payload) });
+      showToast("Servizio aggiunto");
+      const res = await apiFetch<{ workloads: Workload[] }>("/api/workloads");
+      setWorkloads(res.workloads);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Errore creazione servizio");
+      throw err;
+    }
   }
 
   async function handleDeleteWorkload(id: string) {
-    await apiFetch(`/api/workloads/${id}`, { method: "DELETE" });
-    showToast("Servizio rimosso");
-    const res = await apiFetch<{ workloads: Workload[] }>("/api/workloads");
-    setWorkloads(res.workloads);
+    try {
+      await apiFetch(`/api/workloads/${id}`, { method: "DELETE" });
+      showToast("Servizio rimosso");
+      const res = await apiFetch<{ workloads: Workload[] }>("/api/workloads");
+      setWorkloads(res.workloads);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Errore eliminazione servizio");
+    }
   }
 
   const handleRunBackup = useCallback(
     async (jobId: string) => {
-      await apiFetch(`/api/ops/backups/${jobId}/run`, { method: "POST" });
-      showToast("Backup completato");
-      const res = await apiFetch<OpsOverview>("/api/ops/overview");
-      setOps(res);
+      try {
+        await apiFetch(`/api/ops/backups/${jobId}/run`, { method: "POST" });
+        showToast("Backup completato");
+        const res = await apiFetch<OpsOverview>("/api/ops/overview");
+        setOps(res);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Errore esecuzione backup");
+      }
     },
     [showToast]
   );
 
   const handleRestoreBackup = useCallback(
-    async (jobId: string) => {
+    async (jobId: string, stepUpToken?: string) => {
       try {
         await apiFetch(`/api/ops/backups/${jobId}/restore`, {
           method: "POST",
-          confirmDestructive: true,
+          stepUpToken,
         });
         showToast("Backup ripristinato");
         await loadInitialData();
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Errore ripristino");
+        throw err;
       }
     },
     [loadInitialData, showToast]
@@ -303,28 +427,45 @@ export function App() {
     category: string;
     description: string;
   }) {
-    await apiFetch("/api/ops/links", { method: "POST", body: JSON.stringify(payload) });
-    showToast("Quick link salvato");
-    const res = await apiFetch<OpsOverview>("/api/ops/overview");
-    setOps(res);
+    try {
+      await apiFetch("/api/ops/links", { method: "POST", body: JSON.stringify(payload) });
+      showToast("Quick link salvato");
+      const res = await apiFetch<OpsOverview>("/api/ops/overview");
+      setOps(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Errore salvataggio link");
+      throw err;
+    }
   }
 
   async function handleDeleteLink(id: string) {
-    await apiFetch(`/api/ops/links/${id}`, { method: "DELETE" });
-    showToast("Quick link eliminato");
-    const res = await apiFetch<OpsOverview>("/api/ops/overview");
-    setOps(res);
+    try {
+      await apiFetch(`/api/ops/links/${id}`, { method: "DELETE" });
+      showToast("Quick link eliminato");
+      const res = await apiFetch<OpsOverview>("/api/ops/overview");
+      setOps(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Errore eliminazione link");
+    }
   }
 
   async function handleAckAlert(id: string) {
-    await apiFetch(`/api/alerts/${id}/ack`, { method: "POST" });
-    setAlerts((prev) => prev.filter((a) => a.id !== id));
+    try {
+      await apiFetch(`/api/alerts/${id}/ack`, { method: "POST" });
+      setAlerts((prev) => prev.filter((a) => a.id !== id));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Errore conferma alert");
+    }
   }
 
   async function handleEvaluateAlerts() {
-    const res = await apiFetch<{ alerts: AlertItem[] }>("/api/alerts/evaluate", { method: "POST" });
-    setAlerts(res.alerts);
-    showToast("Controllo soglie completato");
+    try {
+      const res = await apiFetch<{ alerts: AlertItem[] }>("/api/alerts/evaluate", { method: "POST" });
+      setAlerts(res.alerts);
+      showToast("Controllo soglie completato");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Errore valutazione soglie");
+    }
   }
 
   async function handleLogout() {
@@ -340,7 +481,7 @@ export function App() {
         id: "cmd-bkp",
         label: "Esegui Backup rapido ora",
         hint: "Backup",
-        run: () => handleRunBackup(firstBackupId),
+        run: () => void handleRunBackup(firstBackupId),
       },
       {
         id: "cmd-alerts",
@@ -353,8 +494,7 @@ export function App() {
         label: "Aggiorna tutti i dati della dashboard",
         hint: "Sync",
         run: () => {
-          loadInitialData();
-          showToast("Dati aggiornati");
+          void loadInitialData().then(() => showToast("Dati aggiornati"));
         },
       },
     ],
@@ -379,6 +519,10 @@ export function App() {
     );
   }
 
+  const openDrawerWithRefresh = (title: string, lines: string[], refresh?: () => void) => {
+    setDrawer({ open: true, title, lines, refresh });
+  };
+
   return (
     <>
       <AmbientBackdrop />
@@ -393,6 +537,19 @@ export function App() {
           onOpenCmd={() => setCmdOpen(true)}
           onLogout={handleLogout}
         >
+          {loadError && (
+            <div className="glass-panel rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-xs border border-amber-400/30 bg-amber-500/10 text-amber-200">
+              <span>{loadError}</span>
+              <button
+                type="button"
+                onClick={() => void loadInitialData()}
+                className="px-3 py-1 rounded-full glass-pill text-zinc-100"
+              >
+                Riprova
+              </button>
+            </div>
+          )}
+
           {activeTab === "overview" && (
             <OverviewPage
               snapshot={snapshot}
@@ -403,26 +560,25 @@ export function App() {
               coolify={coolify}
               aiStatus={aiStatus}
               onNavigate={setActiveTab}
-              onRunQuickBackup={() => handleRunBackup(firstBackupId)}
+              onRunQuickBackup={() => void handleRunBackup(firstBackupId)}
             />
           )}
-          {activeTab === "terminal" && <TerminalPage onToast={showToast} />}
+          {terminalOpened && (
+            <div className={activeTab === "terminal" ? "block" : "hidden"}>
+              <TerminalPage onToast={showToast} visible={activeTab === "terminal"} />
+            </div>
+          )}
           {activeTab === "files" && <FileManagerPage onToast={showToast} />}
           {activeTab === "processes" && (
-            <ProcessesPage
-              onToast={showToast}
-              onOpenDrawer={(title, lines) => setDrawer({ open: true, title, lines })}
-            />
+            <ProcessesPage onToast={showToast} onOpenDrawer={openDrawerWithRefresh} />
           )}
           {activeTab === "coolify" && (
-            <CoolifyProjectsPage
-              onToast={showToast}
-              onOpenDrawer={(title, lines) => setDrawer({ open: true, title, lines })}
-            />
+            <CoolifyProjectsPage onToast={showToast} onOpenDrawer={openDrawerWithRefresh} />
           )}
           {activeTab === "docker" && (
             <DockerPage
               containers={containers}
+              totalRamMb={(snapshot?.memory.total_gb || 16) * 1024}
               onAction={handleContainerAction}
               onOpenLogs={openContainerLogs}
             />
@@ -476,9 +632,14 @@ export function App() {
       />
 
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-full glass-modal text-xs flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-emerald-400" />
-          <span>{toast}</span>
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="toast"
+          className="fixed bottom-5 right-5 left-4 sm:left-auto max-w-[calc(100vw-2rem)] z-50 px-4 py-2.5 rounded-full glass-modal text-xs flex items-center gap-2"
+        >
+          <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+          <span className="truncate">{toast}</span>
         </div>
       )}
     </>

@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Copy, Search, Terminal, X, Check, RefreshCw } from "lucide-react";
+import { copyToClipboard } from "../lib/api";
 
 export function LogDrawer({
   open,
@@ -16,6 +17,17 @@ export function LogDrawer({
 }) {
   const [filter, setFilter] = useState("");
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setFilter("");
+  }, [open, title]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -24,14 +36,23 @@ export function LogDrawer({
 
   if (!open) return null;
 
-  function copyAll() {
-    navigator.clipboard?.writeText(lines.join("\n"));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
+  async function copyAll() {
+    const ok = await copyToClipboard(lines.join("\n"));
+    if (ok) {
+      setCopied(true);
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    }
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end sm:p-3.5">
+    <div
+      className="fixed inset-0 z-50 flex justify-end sm:p-3.5"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Log ${title}`}
+      data-testid="log-drawer"
+    >
       <div
         className="fixed inset-0 bg-black/50 backdrop-blur-sm"
         onClick={onClose}
@@ -50,6 +71,8 @@ export function LogDrawer({
           <div className="flex items-center gap-2">
             {onRefresh && (
               <button
+                type="button"
+                aria-label="Aggiorna log"
                 onClick={onRefresh}
                 className="p-2 rounded-full glass-pill text-zinc-300"
                 title="Aggiorna log"
@@ -58,13 +81,19 @@ export function LogDrawer({
               </button>
             )}
             <button
-              onClick={copyAll}
+              type="button"
+              onClick={() => void copyAll()}
               className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-full glass-pill"
             >
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copied ? "Copiato" : "Copia"}</span>
             </button>
-            <button onClick={onClose} className="p-2 rounded-full glass-pill">
+            <button
+              type="button"
+              aria-label="Chiudi log"
+              onClick={onClose}
+              className="p-2 rounded-full glass-pill"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>

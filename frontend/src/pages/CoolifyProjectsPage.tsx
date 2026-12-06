@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Rocket,
   Play,
@@ -14,9 +14,12 @@ import {
   SlidersHorizontal,
   History,
   X,
+  Eye,
+  EyeOff,
 } from "lucide-react";
-import { apiFetch } from "../lib/api";
+import { apiFetch, copyToClipboard, safeHref } from "../lib/api";
 import { GlassOrbIcon, StatusPill } from "../components/GlassPrimitives";
+import { ConfirmModal } from "../components/ConfirmModal";
 import type { AgentKitInfo, CoolifyOverview, CoolifyResource, ManagedProject } from "../types";
 
 export function CoolifyProjectsPage({
@@ -24,30 +27,65 @@ export function CoolifyProjectsPage({
   onOpenDrawer,
 }: {
   onToast: (msg: string) => void;
-  onOpenDrawer: (title: string, lines: string[]) => void;
+  onOpenDrawer: (title: string, lines: string[], refresh?: () => void) => void;
 }) {
   const [coolify, setCoolify] = useState<CoolifyOverview | null>(null);
   const [kindFilter, setKindFilter] = useState<"all" | "application" | "service" | "database">("all");
   const [projects, setProjects] = useState<ManagedProject[]>([]);
+  const [loadError, setLoadError] = useState("");
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
   const [kitOpen, setKitOpen] = useState(false);
+  const [kitLoading, setKitLoading] = useState(false);
+  const [kitError, setKitError] = useState("");
   const [kitInfo, setKitInfo] = useState<AgentKitInfo | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const [envModal, setEnvModal] = useState<{ uuid: string; name: string; envs: { key: string; value: string }[] } | null>(null);
+  const [envModal, setEnvModal] = useState<{
+    uuid: string;
+    name: string;
+    envs: { key: string; value: string }[];
+  } | null>(null);
+  const [revealedEnvs, setRevealedEnvs] = useState<Record<string, boolean>>({});
   const [newEnvKey, setNewEnvKey] = useState("");
   const [newEnvVal, setNewEnvVal] = useState("");
 
-  async function loadAll() {
-    const [coolData, projData] = await Promise.all([
-      apiFetch<CoolifyOverview>("/api/coolify/overview"),
-      apiFetch<{ projects: ManagedProject[] }>("/api/projects"),
-    ]);
-    setCoolify(coolData);
-    setProjects(projData.projects);
-  }
+  const [stopConfirm, setStopConfirm] = useState<CoolifyResource | null>(null);
+  const [rollbackConfirm, setRollbackConfirm] = useState<ManagedProject | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<ManagedProject | null>(null);
+
+  const copyTimerRef = useRef<number | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoadError("");
+    try {
+      const [coolData, projData] = await Promise.all([
+        apiFetch<CoolifyOverview>("/api/coolify/overview"),
+        apiFetch<{ projects: ManagedProject[] }>("/api/projects"),
+      ]);
+      setCoolify(coolData);
+      setProjects(projData.projects);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Errore caricamento Coolify/progetti");
+    }
+  }, []);
 
   useEffect(() => {
-    loadAll().catch(() => {});
+    void loadAll();
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, [loadAll]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setEnvModal(null);
+        setKitOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   const filteredResources = useMemo(() => {
@@ -59,33 +97,40 @@ export function CoolifyProjectsPage({
     res: CoolifyResource,
     action: "start" | "stop" | "restart" | "deploy"
   ) {
+    setBusyKey(`c:${res.uuid}`);
     try {
-      await apiFetch(`/api/coolify/resources/${res.uuid}/${action}?kind=${res.kind}`, {
+      await apiFetch(`/api/coolify/resources/${encodeURIComponent(res.uuid)}/${action}?kind=${res.kind}`, {
         method: "POST",
       });
       onToast(`Coolify '${res.name}': ${action}`);
       await loadAll();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Errore Coolify");
+    } finally {
+      setBusyKey(null);
     }
   }
 
   async function openCoolifyLogs(res: CoolifyResource) {
-    try {
-      const data = await apiFetch<{ lines: string[] }>(
-        `/api/coolify/resources/${res.uuid}/logs?kind=${res.kind}`
-      );
-      onOpenDrawer(`Coolify: ${res.name}`, data.lines);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Errore lettura log Coolify");
-    }
+    const fetchLogs = async () => {
+      try {
+        const data = await apiFetch<{ lines: string[] }>(
+          `/api/coolify/resources/${encodeURIComponent(res.uuid)}/logs?kind=${res.kind}`
+        );
+        onOpenDrawer(`Coolify: ${res.name}`, data.lines, () => void fetchLogs());
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Errore lettura log Coolify");
+      }
+    };
+    await fetchLogs();
   }
 
   async function openCoolifyEnvs(res: CoolifyResource) {
     try {
       const data = await apiFetch<{ envs: { key: string; value: string }[] }>(
-        `/api/coolify/resources/${res.uuid}/envs`
+        `/api/coolify/resources/${encodeURIComponent(res.uuid)}/envs`
       );
+      setRevealedEnvs({});
       setEnvModal({ uuid: res.uuid, name: res.name, envs: data.envs });
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Errore lettura env");
@@ -96,12 +141,12 @@ export function CoolifyProjectsPage({
     e.preventDefault();
     if (!envModal || !newEnvKey.trim()) return;
     try {
-      await apiFetch(`/api/coolify/resources/${envModal.uuid}/envs`, {
+      await apiFetch(`/api/coolify/resources/${encodeURIComponent(envModal.uuid)}/envs`, {
         method: "POST",
         body: JSON.stringify({ key: newEnvKey.trim(), value: newEnvVal }),
       });
       const updated = await apiFetch<{ envs: { key: string; value: string }[] }>(
-        `/api/coolify/resources/${envModal.uuid}/envs`
+        `/api/coolify/resources/${encodeURIComponent(envModal.uuid)}/envs`
       );
       setEnvModal({ ...envModal, envs: updated.envs });
       setNewEnvKey("");
@@ -113,60 +158,82 @@ export function CoolifyProjectsPage({
   }
 
   async function handleProjectLogs(slug: string) {
-    try {
-      const data = await apiFetch<{ lines: string[] }>(`/api/agent/projects/${slug}/logs`);
-      onOpenDrawer(`Progetto: ${slug}`, data.lines);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Impossibile leggere log progetto");
-    }
+    const fetchLogs = async () => {
+      try {
+        const data = await apiFetch<{ lines: string[] }>(`/api/agent/projects/${encodeURIComponent(slug)}/logs`);
+        onOpenDrawer(`Progetto: ${slug}`, data.lines, () => void fetchLogs());
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Impossibile leggere log progetto");
+      }
+    };
+    await fetchLogs();
   }
 
-  async function handleProjectRollback(p: ManagedProject) {
-    if (!p.previous_version) {
-      onToast("Nessuna versione precedente disponibile per rollback");
-      return;
-    }
+  async function confirmProjectRollback(p: ManagedProject) {
+    if (!p.previous_version) return;
+    setBusyKey(`p:${p.id}`);
     try {
-      await apiFetch(`/api/agent/projects/${p.slug}/rollback`, {
+      await apiFetch(`/api/agent/projects/${encodeURIComponent(p.slug)}/rollback`, {
         method: "POST",
         body: JSON.stringify({ version: p.previous_version }),
       });
       onToast(`Rollback ${p.slug} -> ${p.previous_version} completato`);
+      setRollbackConfirm(null);
       await loadAll();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Errore rollback");
+    } finally {
+      setBusyKey(null);
     }
   }
 
-  async function handleDeleteProject(id: string) {
-    try {
-      await apiFetch(`/api/projects/${id}`, { method: "DELETE" });
-      onToast("Progetto rimosso dal registro");
-      await loadAll();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Errore rimozione");
-    }
+  async function confirmDeleteProject(id: string, stepUpToken?: string) {
+    await apiFetch(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      stepUpToken,
+    });
+    onToast("Progetto rimosso dal registro");
+    setDeleteConfirm(null);
+    await loadAll();
   }
 
   async function openAgentKit() {
     setKitOpen(true);
+    setKitLoading(true);
+    setKitError("");
     try {
       const info = await apiFetch<AgentKitInfo>("/api/agent/kit");
       setKitInfo(info);
-    } catch {
-      // ignore
+    } catch (err) {
+      setKitError(err instanceof Error ? err.message : "Impossibile caricare il Kit Agente");
+    } finally {
+      setKitLoading(false);
     }
   }
 
-  function copyText(id: string, text: string) {
-    navigator.clipboard?.writeText(text);
+  async function copyText(id: string, text: string) {
+    const ok = await copyToClipboard(text);
+    if (!ok) {
+      onToast("Copia negli appunti non riuscita");
+      return;
+    }
     setCopiedKey(id);
     onToast("Copiato negli appunti");
-    setTimeout(() => setCopiedKey(null), 1500);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1500);
   }
 
   return (
     <div className="space-y-5">
+      {loadError && (
+        <div className="glass-panel rounded-2xl px-4 py-3 flex items-center justify-between text-xs border border-rose-400/30 bg-rose-500/10 text-rose-200">
+          <span>{loadError}</span>
+          <button type="button" onClick={() => void loadAll()} className="px-3 py-1 rounded-full glass-pill">
+            Riprova
+          </button>
+        </div>
+      )}
+
       {/* Coolify Control Bar */}
       <section className="glass-panel rounded-[22px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3.5 min-w-0">
@@ -199,7 +266,8 @@ export function CoolifyProjectsPage({
         </div>
 
         <button
-          onClick={openAgentKit}
+          type="button"
+          onClick={() => void openAgentKit()}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-full glass-cta text-xs font-medium"
         >
           <Sparkles className="w-3.5 h-3.5" />
@@ -208,12 +276,12 @@ export function CoolifyProjectsPage({
       </section>
 
       {/* Coolify Apps, Services & Databases Table */}
-      <section className="glass-panel rounded-[22px] overflow-x-auto">
+      <section className="glass-panel rounded-[22px] overflow-hidden">
         <div className="px-5 py-3.5 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-semibold tracking-tight">
             Applicazioni, Servizi & Database Coolify
           </h2>
-          <div className="inline-flex rounded-full glass-inner p-1 text-xs">
+          <div className="inline-flex flex-wrap rounded-full glass-inner p-1 text-xs">
             {(
               [
                 ["all", "Tutti"],
@@ -224,6 +292,7 @@ export function CoolifyProjectsPage({
             ).map(([k, lbl]) => (
               <button
                 key={k}
+                type="button"
                 onClick={() => setKindFilter(k)}
                 className={`px-3 py-1 rounded-full transition-all ${
                   kindFilter === k ? "glass-pill text-white" : "text-zinc-400"
@@ -234,107 +303,131 @@ export function CoolifyProjectsPage({
             ))}
           </div>
         </div>
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="border-b border-white/10 text-zinc-400">
-              <th className="py-3 px-5 font-medium">Risorsa</th>
-              <th className="py-3 px-4 font-medium">Stato</th>
-              <th className="py-3 px-4 font-medium">Sorgente / Branch</th>
-              <th className="py-3 px-4 font-medium">Dominio</th>
-              <th className="py-3 px-5 font-medium text-right">Azioni</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-white/10">
-            {filteredResources.map((r) => {
-              const isRunning = r.status.toLowerCase().startsWith("running");
-              return (
-                <tr key={r.uuid} className="hover:bg-white/[0.03] transition-colors">
-                  <td className="py-3.5 px-5">
-                    <div className="font-mono font-semibold">{r.name}</div>
-                    <div className="text-xs text-zinc-400 mt-0.5">
-                      {r.kind} · {r.build_pack}
-                    </div>
-                  </td>
-                  <td className="py-3.5 px-4">
-                    <StatusPill status={r.status} />
-                  </td>
-                  <td className="py-3.5 px-4 font-mono text-zinc-400">
-                    <div>{r.git_repository || "—"}</div>
-                    <div className="text-zinc-500">{r.git_branch}</div>
-                  </td>
-                  <td className="py-3.5 px-4 font-mono">
-                    {r.fqdn ? (
-                      <a
-                        href={r.fqdn}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-sky-300 hover:underline"
-                      >
-                        <span>{r.fqdn}</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    ) : (
-                      <span className="text-zinc-500">Interno</span>
-                    )}
-                  </td>
-                  <td className="py-3.5 px-5 text-right whitespace-nowrap">
-                    <div className="inline-flex items-center gap-1.5">
-                      <button
-                        onClick={() => handleCoolifyAction(r, "deploy")}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full glass-pill text-sky-200"
-                      >
-                        <Rocket className="w-3 h-3" />
-                        <span>Deploy</span>
-                      </button>
-                      {isRunning ? (
-                        <>
-                          <button
-                            onClick={() => handleCoolifyAction(r, "restart")}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full glass-pill"
-                          >
-                            <RotateCw className="w-3 h-3" />
-                            <span>Riavvia</span>
-                          </button>
-                          <button
-                            onClick={() => handleCoolifyAction(r, "stop")}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full glass-pill"
-                          >
-                            <Square className="w-3 h-3" />
-                            <span>Ferma</span>
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          onClick={() => handleCoolifyAction(r, "start")}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full glass-pill"
-                        >
-                          <Play className="w-3 h-3" />
-                          <span>Avvia</span>
-                        </button>
-                      )}
-                      <button
-                        onClick={() => openCoolifyLogs(r)}
-                        className="p-1.5 rounded-full glass-pill"
-                        title="Log Coolify"
-                      >
-                        <Terminal className="w-3.5 h-3.5" />
-                      </button>
-                      {r.kind === "application" && (
-                        <button
-                          onClick={() => openCoolifyEnvs(r)}
-                          className="p-1.5 rounded-full glass-pill"
-                          title="Variabili d'ambiente"
-                        >
-                          <SlidersHorizontal className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-white/10 text-zinc-400">
+                <th className="py-3 px-5 font-medium">Risorsa</th>
+                <th className="py-3 px-4 font-medium">Stato</th>
+                <th className="py-3 px-4 font-medium">Sorgente / Branch</th>
+                <th className="py-3 px-4 font-medium">Dominio</th>
+                <th className="py-3 px-5 font-medium text-right">Azioni</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/10">
+              {filteredResources.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-8 text-center text-zinc-500">
+                    Nessuna risorsa Coolify rilevata.
                   </td>
                 </tr>
-              );
-            })}
-          </tbody>
-        </table>
+              ) : (
+                filteredResources.map((r) => {
+                  const isRunning = r.status.toLowerCase().startsWith("running");
+                  const isBusy = busyKey === `c:${r.uuid}`;
+                  const href = safeHref(r.fqdn);
+                  return (
+                    <tr key={r.uuid} className="hover:bg-white/[0.03] transition-colors">
+                      <td className="py-3.5 px-5">
+                        <div className="font-mono font-semibold">{r.name}</div>
+                        <div className="text-xs text-zinc-400 mt-0.5">
+                          {r.kind} · {r.build_pack}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <StatusPill status={r.status} />
+                      </td>
+                      <td className="py-3.5 px-4 font-mono text-zinc-400">
+                        <div>{r.git_repository || "—"}</div>
+                        <div className="text-zinc-500">{r.git_branch}</div>
+                      </td>
+                      <td className="py-3.5 px-4 font-mono">
+                        {href ? (
+                          <a
+                            href={href}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-sky-300 hover:underline"
+                          >
+                            <span>{r.fqdn}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          <span className="text-zinc-500">Interno</span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleCoolifyAction(r, "deploy")}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full glass-pill text-sky-200 disabled:opacity-50"
+                          >
+                            <Rocket className="w-3 h-3" />
+                            <span>Deploy</span>
+                          </button>
+                          {isRunning ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleCoolifyAction(r, "restart")}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full glass-pill disabled:opacity-50"
+                              >
+                                <RotateCw className="w-3 h-3" />
+                                <span>Riavvia</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setStopConfirm(r)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full glass-pill disabled:opacity-50"
+                              >
+                                <Square className="w-3 h-3" />
+                                <span>Ferma</span>
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleCoolifyAction(r, "start")}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full glass-pill disabled:opacity-50"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>Avvia</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            aria-label={`Log Coolify ${r.name}`}
+                            onClick={() => void openCoolifyLogs(r)}
+                            className="p-1.5 rounded-full glass-pill"
+                            title="Log Coolify"
+                          >
+                            <Terminal className="w-3.5 h-3.5" />
+                          </button>
+                          {r.kind === "application" && (
+                            <button
+                              type="button"
+                              aria-label={`Variabili ambiente ${r.name}`}
+                              onClick={() => void openCoolifyEnvs(r)}
+                              className="p-1.5 rounded-full glass-pill"
+                              title="Variabili d'ambiente"
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
 
       {/* Managed Projects with Versions, Rollback & Logs */}
@@ -351,95 +444,120 @@ export function CoolifyProjectsPage({
           <span className="text-xs font-mono text-zinc-400">{projects.length} progetti</span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {projects.map((p) => (
-            <div
-              key={p.id}
-              className="glass-panel glass-panel-interactive rounded-[22px] p-5 flex flex-col justify-between gap-4"
-            >
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <GlassOrbIcon accent="#a78bfa">
-                      <FolderGit2 className="w-4 h-4" />
-                    </GlassOrbIcon>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <h3 className="text-sm font-semibold truncate">{p.name}</h3>
-                        <span className="px-2 py-0.5 rounded-full glass-inner text-[11px] font-mono text-sky-300">
-                          {p.version || "v1"}
-                        </span>
+        {projects.length === 0 ? (
+          <div className="glass-panel rounded-[22px] p-8 text-center text-xs text-zinc-500">
+            Nessun progetto registrato. Usa il server MCP o <code className="font-mono">mi9ctl push</code> per deployare automaticamente.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+            {projects.map((p) => {
+              const pHref = safeHref(p.url);
+              return (
+                <div
+                  key={p.id}
+                  data-testid={`project-card-${p.slug}`}
+                  className="glass-panel glass-panel-interactive rounded-[22px] p-5 flex flex-col justify-between gap-4"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <GlassOrbIcon accent="#a78bfa">
+                          <FolderGit2 className="w-4 h-4" />
+                        </GlassOrbIcon>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <h3 className="text-sm font-semibold truncate">{p.name}</h3>
+                            <span className="px-2 py-0.5 rounded-full glass-inner text-[11px] font-mono text-sky-300">
+                              {p.version || "v1"}
+                            </span>
+                          </div>
+                          <div className="text-xs text-zinc-400 font-mono truncate">
+                            {p.runtime} · {p.type}
+                            {p.resource_limits?.mem_mb ? ` · ${p.resource_limits.mem_mb} MB` : ""}
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-xs text-zinc-400 font-mono truncate">
-                        {p.runtime} · {p.type}
-                        {p.resource_limits?.mem_mb ? ` · ${p.resource_limits.mem_mb} MB` : ""}
-                      </div>
+                      <StatusPill status={p.status} />
+                    </div>
+                    <p className="text-xs text-zinc-400 leading-relaxed">
+                      {p.description || "Progetto registrato su MI9"}
+                    </p>
+                    <div className="p-2.5 rounded-xl glass-inner font-mono text-xs text-zinc-300 truncate">
+                      {p.path}
                     </div>
                   </div>
-                  <StatusPill status={p.status} />
-                </div>
-                <p className="text-xs text-zinc-400 leading-relaxed">
-                  {p.description || "Progetto registrato su MI9"}
-                </p>
-                <div className="p-2.5 rounded-xl glass-inner font-mono text-xs text-zinc-300 truncate">
-                  {p.path}
-                </div>
-              </div>
 
-              <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="text-zinc-500 font-mono">by {p.deployed_by}</span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() => handleProjectLogs(p.slug)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill"
-                    title="Vedi log"
-                  >
-                    <Terminal className="w-3 h-3" />
-                    <span>Log</span>
-                  </button>
-                  {p.previous_version && (
-                    <button
-                      onClick={() => handleProjectRollback(p)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill text-amber-200"
-                      title={`Rollback a ${p.previous_version}`}
-                    >
-                      <History className="w-3 h-3" />
-                      <span>Rollback</span>
-                    </button>
-                  )}
-                  {p.url && (
-                    <a
-                      href={p.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="p-1.5 rounded-full glass-pill"
-                      title="Apri URL"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  )}
-                  <button
-                    onClick={() => handleDeleteProject(p.id)}
-                    className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
-                    title="Rimuovi dal registro"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-zinc-500 font-mono">by {p.deployed_by}</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleProjectLogs(p.slug)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill"
+                        title="Vedi log"
+                      >
+                        <Terminal className="w-3 h-3" />
+                        <span>Log</span>
+                      </button>
+                      {p.previous_version && (
+                        <button
+                          type="button"
+                          onClick={() => setRollbackConfirm(p)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill text-amber-200"
+                          title={`Rollback a ${p.previous_version}`}
+                        >
+                          <History className="w-3 h-3" />
+                          <span>Rollback</span>
+                        </button>
+                      )}
+                      {pHref && (
+                        <a
+                          href={pHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={`Apri ${p.name}`}
+                          className="p-1.5 rounded-full glass-pill"
+                          title="Apri URL"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Rimuovi progetto ${p.name}`}
+                        onClick={() => setDeleteConfirm(p)}
+                        className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
+                        title="Rimuovi dal registro"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
-          ))}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Coolify Env Vars Modal */}
       {envModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Variabili ambiente ${envModal.name}`}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setEnvModal(null)} />
           <div className="relative z-10 w-full max-w-lg rounded-[26px] glass-modal p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">Variabili d'ambiente · {envModal.name}</h3>
-              <button onClick={() => setEnvModal(null)} className="p-1.5 rounded-full glass-pill">
+              <button
+                type="button"
+                aria-label="Chiudi variabili ambiente"
+                onClick={() => setEnvModal(null)}
+                className="p-1.5 rounded-full glass-pill"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -447,21 +565,34 @@ export function CoolifyProjectsPage({
               {envModal.envs.length === 0 ? (
                 <div className="text-zinc-400">Nessuna variabile configurata.</div>
               ) : (
-                envModal.envs.map((ev) => (
-                  <div key={ev.key} className="p-2.5 rounded-xl glass-inner flex justify-between gap-3">
-                    <span className="text-sky-300">{ev.key}</span>
-                    <span className="text-zinc-300 truncate">{ev.value}</span>
-                  </div>
-                ))
+                envModal.envs.map((ev) => {
+                  const shown = Boolean(revealedEnvs[ev.key]);
+                  return (
+                    <div key={ev.key} className="p-2.5 rounded-xl glass-inner flex items-center justify-between gap-2">
+                      <span className="text-sky-300 shrink-0">{ev.key}</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-zinc-300 truncate">{shown ? ev.value : "••••••••"}</span>
+                        <button
+                          type="button"
+                          aria-label={shown ? `Nascondi ${ev.key}` : `Mostra ${ev.key}`}
+                          onClick={() => setRevealedEnvs((p) => ({ ...p, [ev.key]: !p[ev.key] }))}
+                          className="p-1 rounded-full glass-pill text-zinc-400 shrink-0"
+                        >
+                          {shown ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
               )}
             </div>
-            <form onSubmit={saveCoolifyEnv} className="flex gap-2 text-xs">
+            <form onSubmit={saveCoolifyEnv} className="flex flex-col sm:flex-row gap-2 text-xs">
               <input
                 required
                 placeholder="KEY"
                 value={newEnvKey}
                 onChange={(e) => setNewEnvKey(e.target.value)}
-                className="w-1/3 px-3 py-2 rounded-xl glass-inner font-mono focus:outline-none"
+                className="sm:w-1/3 px-3 py-2 rounded-xl glass-inner font-mono focus:outline-none"
               />
               <input
                 placeholder="VALUE"
@@ -479,7 +610,12 @@ export function CoolifyProjectsPage({
 
       {/* Agent Kit Modal */}
       {kitOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Kit Auto-Deploy per Agenti AI"
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setKitOpen(false)} />
           <div className="relative z-10 w-full max-w-2xl rounded-[26px] glass-modal p-6 space-y-5 max-h-[90vh] overflow-y-auto">
             <div className="flex items-start justify-between gap-3">
@@ -489,17 +625,25 @@ export function CoolifyProjectsPage({
                   Per token scoped revocabili e file MCP pronti usa la sezione Sicurezza & Agenti.
                 </p>
               </div>
-              <button onClick={() => setKitOpen(false)} className="p-1.5 rounded-full glass-pill">
+              <button
+                type="button"
+                aria-label="Chiudi Kit Auto-Deploy"
+                onClick={() => setKitOpen(false)}
+                className="p-1.5 rounded-full glass-pill"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            {kitInfo && (
+            {kitLoading && <div className="text-xs text-zinc-400">Caricamento configurazione...</div>}
+            {kitError && <div className="text-xs text-rose-300">{kitError}</div>}
+            {kitInfo && !kitLoading && (
               <div className="space-y-4 text-xs">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="font-medium text-zinc-200">Prompt operativo per il Coding Agent</span>
                     <button
-                      onClick={() => copyText("prompt", kitInfo.agent_prompt)}
+                      type="button"
+                      onClick={() => void copyText("prompt", kitInfo.agent_prompt)}
                       className="inline-flex items-center gap-1 px-3 py-1 rounded-full glass-pill"
                     >
                       {copiedKey === "prompt" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
@@ -523,6 +667,40 @@ export function CoolifyProjectsPage({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(stopConfirm)}
+        title="Ferma Risorsa Coolify"
+        message={`Confermi l'arresto di '${stopConfirm?.name}' (${stopConfirm?.kind}) su Coolify?`}
+        confirmLabel="Ferma Risorsa"
+        onCancel={() => setStopConfirm(null)}
+        onConfirm={async () => {
+          if (stopConfirm) await handleCoolifyAction(stopConfirm, "stop");
+          setStopConfirm(null);
+        }}
+      />
+
+      <ConfirmModal
+        open={Boolean(rollbackConfirm)}
+        title="Rollback Release Progetto"
+        message={`Ripristinare '${rollbackConfirm?.name}' dalla release ${rollbackConfirm?.version} alla precedente ${rollbackConfirm?.previous_version}?`}
+        confirmLabel="Esegui Rollback"
+        busy={Boolean(rollbackConfirm && busyKey === `p:${rollbackConfirm.id}`)}
+        onCancel={() => setRollbackConfirm(null)}
+        onConfirm={() => (rollbackConfirm ? confirmProjectRollback(rollbackConfirm) : undefined)}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteConfirm)}
+        title="Rimuovi Progetto"
+        message={`Eliminare definitivamente '${deleteConfirm?.name}' dal registro progetti?`}
+        confirmLabel="Rimuovi Progetto"
+        requireStepUp
+        stepUpAction="project_delete"
+        stepUpResource={deleteConfirm?.id || "*"}
+        onCancel={() => setDeleteConfirm(null)}
+        onConfirm={(tok) => (deleteConfirm ? confirmDeleteProject(deleteConfirm.id, tok) : undefined)}
+      />
     </div>
   );
 }

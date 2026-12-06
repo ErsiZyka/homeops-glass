@@ -3,7 +3,8 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { Plus, RotateCw, Trash2, Terminal as TerminalIcon, X, Server } from "lucide-react";
-import { apiFetch, buildWsUrl } from "../lib/api";
+import { apiFetch, buildWsUrl, requestWsTicket } from "../lib/api";
+import { ConfirmModal } from "../components/ConfirmModal";
 import type { SshProfile } from "../types";
 
 interface TermSession {
@@ -22,6 +23,17 @@ const QUICK_COMMANDS = [
   { label: "neofetch", cmd: "neofetch\r" },
 ];
 
+function safeFit(fitAddon: FitAddon | null, el: HTMLDivElement | null) {
+  if (!fitAddon || !el) return;
+  if (el.clientWidth > 0 && el.clientHeight > 0) {
+    try {
+      fitAddon.fit();
+    } catch {
+      // ignore layout timing error
+    }
+  }
+}
+
 function TerminalPane({
   session,
   active,
@@ -37,11 +49,15 @@ function TerminalPane({
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     let disposed = false;
+    let resizeTimer: number | null = null;
+    let ws: WebSocket | null = null;
 
     const term = new XTerm({
       cursorBlink: true,
@@ -58,54 +74,80 @@ function TerminalPane({
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
-    fitAddon.fit();
+    safeFit(fitAddon, el);
     termRef.current = term;
     fitRef.current = fitAddon;
 
-    const profileParam = session.profileId ? `?profile_id=${encodeURIComponent(session.profileId)}` : "";
-    const ws = new WebSocket(buildWsUrl(`/ws/terminal${profileParam}`));
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      if (disposed) return;
-      onStatusChange(session.id, true);
-      fitAddon.fit();
-      ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-      if (active) term.focus();
-    };
-    ws.onmessage = (ev) => {
-      term.write(typeof ev.data === "string" ? ev.data : "");
-    };
-    ws.onclose = () => {
-      onStatusChange(session.id, false);
-      term.writeln("\r\n\x1b[33m[Sessione terminale chiusa]\x1b[0m");
-    };
-    ws.onerror = () => onStatusChange(session.id, false);
-
     const disp = term.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(data);
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
     });
 
     const ro = new ResizeObserver(() => {
-      fitAddon.fit();
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-      }
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        if (disposed) return;
+        safeFit(fitAddon, el);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+        }
+      }, 100);
     });
     ro.observe(el);
 
+    void (async () => {
+      try {
+        const ticket = await requestWsTicket("terminal");
+        if (disposed) return;
+        const params = new URLSearchParams({ ticket });
+        if (session.profileId) params.set("profile_id", session.profileId);
+        ws = new WebSocket(buildWsUrl(`/ws/terminal?${params.toString()}`));
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (disposed || !ws) return;
+          onStatusChange(session.id, true);
+          safeFit(fitAddon, el);
+          ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+          if (activeRef.current) term.focus();
+        };
+        ws.onmessage = (ev) => {
+          if (disposed) return;
+          term.write(typeof ev.data === "string" ? ev.data : "");
+        };
+        ws.onclose = () => {
+          if (disposed) return;
+          onStatusChange(session.id, false);
+          term.writeln("\r\n\x1b[33m[Sessione terminale chiusa]\x1b[0m");
+        };
+        ws.onerror = () => {
+          if (!disposed) onStatusChange(session.id, false);
+        };
+      } catch (err) {
+        if (!disposed) {
+          onStatusChange(session.id, false);
+          const msg = err instanceof Error ? err.message : "Errore ticket WS";
+          term.writeln(`\r\n\x1b[31m[Errore connessione terminale: ${msg}]\x1b[0m`);
+        }
+      }
+    })();
+
     return () => {
       disposed = true;
+      if (resizeTimer) window.clearTimeout(resizeTimer);
       ro.disconnect();
       disp.dispose();
-      ws.close();
+      ws?.close();
       term.dispose();
+      wsRef.current = null;
+      termRef.current = null;
+      fitRef.current = null;
+      quickCmdRef.current = null;
     };
-  }, [session.id, session.profileId, session.reconnectNonce]);
+  }, [session.id, session.profileId, session.reconnectNonce, onStatusChange, quickCmdRef]);
 
   useEffect(() => {
     if (active) {
-      fitRef.current?.fit();
+      safeFit(fitRef.current, containerRef.current);
       termRef.current?.focus();
       quickCmdRef.current = (cmd: string) => {
         if (cmd === "__CLEAR__") {
@@ -123,12 +165,18 @@ function TerminalPane({
   return (
     <div
       ref={containerRef}
-      className={`h-[460px] w-full p-3 bg-[#07090f] ${active ? "block" : "hidden"}`}
+      className={`h-[340px] sm:h-[440px] lg:h-[500px] w-full p-3 bg-[#07090f] ${active ? "block" : "hidden"}`}
     />
   );
 }
 
-export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
+export function TerminalPage({
+  onToast,
+  visible = true,
+}: {
+  onToast: (msg: string) => void;
+  visible?: boolean;
+}) {
   const [profiles, setProfiles] = useState<SshProfile[]>([]);
   const [selectedProfile, setSelectedProfile] = useState("");
   const [sessions, setSessions] = useState<TermSession[]>([
@@ -137,6 +185,7 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
   const [activeId, setActiveId] = useState("tab-1");
   const [statusMap, setStatusMap] = useState<Record<string, boolean>>({});
   const [modalOpen, setModalOpen] = useState(false);
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
 
   const [pName, setPName] = useState("");
   const [pHost, setPHost] = useState("");
@@ -144,20 +193,41 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
   const [pUser, setPUser] = useState("ubuntu");
   const [pAuth, setPAuth] = useState<"key_path" | "private_key" | "password">("key_path");
   const [pSecret, setPSecret] = useState("");
+  const [pPassphrase, setPPassphrase] = useState("");
+  const [pKnownHosts, setPKnownHosts] = useState<"tofu" | "strict">("tofu");
 
   const quickCmdRef = useRef<((cmd: string) => void) | null>(null);
 
-  async function loadProfiles() {
-    const res = await apiFetch<{ profiles: SshProfile[] }>("/api/ssh/profiles");
-    setProfiles(res.profiles);
-    if (!selectedProfile && res.profiles.length > 0) {
-      setSelectedProfile(res.profiles[0].id);
+  const handleStatusChange = useRef((id: string, ok: boolean) => {
+    setStatusMap((prev) => ({ ...prev, [id]: ok }));
+  }).current;
+
+  async function loadProfiles(preferredId?: string) {
+    try {
+      const res = await apiFetch<{ profiles: SshProfile[] }>("/api/ssh/profiles");
+      setProfiles(res.profiles);
+      setSelectedProfile((cur) => {
+        if (preferredId !== undefined) return preferredId;
+        if (cur && res.profiles.some((p) => p.id === cur)) return cur;
+        return res.profiles.length > 0 ? res.profiles[0].id : "";
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore caricamento profili SSH");
     }
   }
 
   useEffect(() => {
-    loadProfiles().catch(() => {});
+    void loadProfiles();
   }, []);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setModalOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [modalOpen]);
 
   function addSession() {
     const idx = sessions.length + 1;
@@ -179,6 +249,11 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
     if (sessions.length <= 1) return;
     const next = sessions.filter((s) => s.id !== id);
     setSessions(next);
+    setStatusMap((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
     if (activeId === id) setActiveId(next[0].id);
   }
 
@@ -202,6 +277,8 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
           username: pUser,
           auth_type: pAuth,
           secret: pSecret,
+          passphrase: pPassphrase,
+          known_hosts_policy: pKnownHosts,
         }),
       });
       onToast(`Profilo SSH '${res.profile.name}' salvato`);
@@ -209,24 +286,26 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
       setPName("");
       setPHost("");
       setPSecret("");
-      await loadProfiles();
-      setSelectedProfile(res.profile.id);
+      setPPassphrase("");
+      await loadProfiles(res.profile.id);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Errore salvataggio profilo SSH");
     }
   }
 
-  async function deleteProfile(id: string) {
-    try {
-      await apiFetch(`/api/ssh/profiles/${id}`, { method: "DELETE" });
-      onToast("Profilo SSH rimosso");
-      await loadProfiles();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Impossibile eliminare profilo");
-    }
+  async function confirmDeleteProfile(stepUpToken?: string) {
+    if (!deleteTargetId) return;
+    await apiFetch(`/api/ssh/profiles/${encodeURIComponent(deleteTargetId)}`, {
+      method: "DELETE",
+      stepUpToken,
+    });
+    onToast("Profilo SSH rimosso");
+    setDeleteTargetId(null);
+    await loadProfiles("");
   }
 
   const activeConnected = Boolean(statusMap[activeId]);
+  const selectedObj = profiles.find((p) => p.id === selectedProfile);
 
   return (
     <div className="space-y-4">
@@ -236,6 +315,7 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full glass-inner">
             <Server className="w-3.5 h-3.5 text-sky-400" />
             <select
+              aria-label="Profilo SSH"
               value={selectedProfile}
               onChange={(e) => setSelectedProfile(e.target.value)}
               className="bg-transparent text-xs text-zinc-100 focus:outline-none"
@@ -251,6 +331,8 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
             </select>
           </div>
           <button
+            type="button"
+            data-testid="new-terminal-session-btn"
             onClick={addSession}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full glass-cta font-medium"
           >
@@ -258,14 +340,17 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
             <span>Nuova Sessione</span>
           </button>
           <button
+            type="button"
             onClick={() => setModalOpen(true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill"
           >
             <span>+ Profilo SSH</span>
           </button>
-          {selectedProfile && selectedProfile !== "env-host" && (
+          {selectedObj && selectedObj.source !== "env" && (
             <button
-              onClick={() => deleteProfile(selectedProfile)}
+              type="button"
+              aria-label="Elimina profilo SSH selezionato"
+              onClick={() => setDeleteTargetId(selectedObj.id)}
               className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
               title="Elimina profilo selezionato"
             >
@@ -276,6 +361,7 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
 
         <div className="flex items-center gap-2 text-xs">
           <button
+            type="button"
             onClick={() => quickCmdRef.current?.("__CLEAR__")}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill"
           >
@@ -283,6 +369,7 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
             <span>Pulisci</span>
           </button>
           <button
+            type="button"
             onClick={reconnectActive}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill"
           >
@@ -297,6 +384,7 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
         {QUICK_COMMANDS.map((q) => (
           <button
             key={q.label}
+            type="button"
             onClick={() => quickCmdRef.current?.(q.cmd)}
             className="px-3 py-1 rounded-full glass-pill text-xs font-mono text-zinc-300"
           >
@@ -308,33 +396,39 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
       {/* Multi-Tab Frosted Glass Terminal Window */}
       <div className="glass-panel rounded-[24px] overflow-hidden">
         <div className="px-4 py-2.5 border-b border-white/10 bg-white/[0.03] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-3 overflow-x-auto">
+          <div className="flex items-center gap-3 overflow-x-auto max-w-full">
             <div className="flex items-center gap-1.5 shrink-0">
               <span className="w-3 h-3 rounded-full bg-rose-400/80" />
               <span className="w-3 h-3 rounded-full bg-amber-400/80" />
               <span className="w-3 h-3 rounded-full bg-emerald-400/80" />
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5" role="tablist" aria-label="Sessioni terminale">
               {sessions.map((s) => {
                 const isAct = s.id === activeId;
                 return (
                   <div
                     key={s.id}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono cursor-pointer border ${
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono border ${
                       isAct
                         ? "glass-nav-active text-white"
                         : "border-transparent text-zinc-400 hover:text-zinc-200"
                     }`}
-                    onClick={() => setActiveId(s.id)}
                   >
-                    <TerminalIcon className="w-3 h-3 text-sky-400" />
-                    <span>{s.label}</span>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isAct}
+                      onClick={() => setActiveId(s.id)}
+                      className="inline-flex items-center gap-1.5"
+                    >
+                      <TerminalIcon className="w-3 h-3 text-sky-400" />
+                      <span>{s.label}</span>
+                    </button>
                     {sessions.length > 1 && (
                       <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          closeSession(s.id);
-                        }}
+                        type="button"
+                        aria-label={`Chiudi ${s.label}`}
+                        onClick={() => closeSession(s.id)}
                         className="text-zinc-400 hover:text-white"
                       >
                         <X className="w-3 h-3" />
@@ -347,6 +441,7 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
           </div>
 
           <span
+            data-testid="terminal-status"
             className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-mono ${
               activeConnected
                 ? "bg-emerald-500/15 text-emerald-300"
@@ -366,8 +461,8 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
           <TerminalPane
             key={s.id}
             session={s}
-            active={s.id === activeId}
-            onStatusChange={(id, ok) => setStatusMap((prev) => ({ ...prev, [id]: ok }))}
+            active={visible && s.id === activeId}
+            onStatusChange={handleStatusChange}
             quickCmdRef={quickCmdRef}
           />
         ))}
@@ -375,12 +470,22 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
 
       {/* Add SSH Profile Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Nuovo Profilo SSH"
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setModalOpen(false)} />
           <form onSubmit={createProfile} className="relative z-10 w-full max-w-md rounded-[26px] glass-modal p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">Nuovo Profilo SSH (cifrato a riposo)</h3>
-              <button type="button" onClick={() => setModalOpen(false)} className="p-1.5 rounded-full glass-pill">
+              <button
+                type="button"
+                aria-label="Chiudi modale SSH"
+                onClick={() => setModalOpen(false)}
+                className="p-1.5 rounded-full glass-pill"
+              >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -390,7 +495,7 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
                 placeholder="Nome profilo (es. MI9 Ubuntu LAN)"
                 value={pName}
                 onChange={(e) => setPName(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
+                className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
               />
               <div className="grid grid-cols-3 gap-2">
                 <input
@@ -417,6 +522,7 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
                   className="px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
                 />
                 <select
+                  aria-label="Metodo autenticazione SSH"
                   value={pAuth}
                   onChange={(e) => setPAuth(e.target.value as typeof pAuth)}
                   className="px-3 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
@@ -426,19 +532,47 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
                   <option value="password" className="bg-zinc-900">Password</option>
                 </select>
               </div>
-              <textarea
-                rows={3}
-                placeholder={
-                  pAuth === "key_path"
-                    ? "/app/ssh/mi9_ed25519"
-                    : pAuth === "private_key"
-                      ? "-----BEGIN OPENSSH PRIVATE KEY-----"
-                      : "Password SSH"
-                }
-                value={pSecret}
-                onChange={(e) => setPSecret(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
-              />
+              {pAuth === "password" ? (
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Password SSH"
+                  value={pSecret}
+                  onChange={(e) => setPSecret(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
+                />
+              ) : (
+                <textarea
+                  rows={3}
+                  placeholder={
+                    pAuth === "key_path"
+                      ? "/app/ssh/mi9_ed25519"
+                      : "-----BEGIN OPENSSH PRIVATE KEY-----"
+                  }
+                  value={pSecret}
+                  onChange={(e) => setPSecret(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
+                />
+              )}
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Passphrase chiave (opzionale)"
+                  value={pPassphrase}
+                  onChange={(e) => setPPassphrase(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
+                />
+                <select
+                  aria-label="Politica known_hosts"
+                  value={pKnownHosts}
+                  onChange={(e) => setPKnownHosts(e.target.value as typeof pKnownHosts)}
+                  className="px-3 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
+                >
+                  <option value="tofu" className="bg-zinc-900">Host key: TOFU</option>
+                  <option value="strict" className="bg-zinc-900">Host key: Strict</option>
+                </select>
+              </div>
             </div>
             <button type="submit" className="w-full py-2.5 rounded-full glass-cta text-xs font-medium">
               Salva Profilo SSH
@@ -446,6 +580,18 @@ export function TerminalPage({ onToast }: { onToast: (msg: string) => void }) {
           </form>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(deleteTargetId)}
+        title="Elimina Profilo SSH"
+        message="Rimuovere definitivamente questo profilo SSH e le relative credenziali cifrate?"
+        confirmLabel="Elimina profilo"
+        requireStepUp
+        stepUpAction="ssh_profile_delete"
+        stepUpResource={deleteTargetId || "*"}
+        onCancel={() => setDeleteTargetId(null)}
+        onConfirm={confirmDeleteProfile}
+      />
     </div>
   );
 }

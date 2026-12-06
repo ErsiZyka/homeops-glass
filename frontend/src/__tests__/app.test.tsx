@@ -102,4 +102,70 @@ describe("MI9 Control Frontend Components", () => {
     await screen.findByText(/server:read/i);
     expect(screen.getByText(/Configurazioni MCP & CLI/i)).toBeInTheDocument();
   });
+
+  it("enforces step-up password verification in ConfirmModal before invoking onConfirm", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ step_up_token: "su-tok-123", expires_at: "2026-12-06T00:05:00Z", ttl_seconds: 120 }),
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const onConfirm = vi.fn();
+    render(
+      <ConfirmModal
+        open={true}
+        title="Elimina File"
+        message="Conferma eliminazione"
+        requireStepUp={true}
+        stepUpAction="file_delete"
+        stepUpResource="/srv/projects/demo.txt"
+        confirmLabel="Elimina ora"
+        onConfirm={onConfirm}
+        onCancel={vi.fn()}
+      />
+    );
+
+    // Empty password must show validation error and avoid API calls
+    fireEvent.click(screen.getByTestId("stepup-confirm-btn"));
+    expect(await screen.findByTestId("stepup-error")).toHaveTextContent(/Inserisci la password/i);
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    // Valid password fetches step-up token and forwards it to onConfirm
+    fireEvent.change(screen.getByTestId("stepup-password"), { target: { value: "changeme-mi9" } });
+    fireEvent.click(screen.getByTestId("stepup-confirm-btn"));
+    await vi.waitFor(() => expect(onConfirm).toHaveBeenCalledWith("su-tok-123"));
+    expect(mockFetch).toHaveBeenCalledWith(
+      "/api/auth/step-up",
+      expect.objectContaining({ method: "POST" })
+    );
+  });
+
+  it("injects X-MI9-CSRF cookie header and X-MI9-StepUp-Token in apiFetch mutations", async () => {
+    const { apiFetch } = await import("../lib/api");
+    document.cookie = "mi9_csrf=csrf-abc-999; path=/";
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    await apiFetch("/api/files/write", {
+      method: "POST",
+      stepUpToken: "stepup-xyz",
+      body: JSON.stringify({ path: "a", content: "b" }),
+    });
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      "/api/files/write",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({
+          "X-MI9-CSRF": "csrf-abc-999",
+          "X-MI9-StepUp-Token": "stepup-xyz",
+        }),
+      })
+    );
+  });
 });

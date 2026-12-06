@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   Folder,
   FileText,
@@ -29,23 +29,42 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
   const [mkdirName, setMkdirName] = useState("");
   const [mkdirOpen, setMkdirOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
+  const [saving, setSaving] = useState(false);
 
-  async function loadDir(targetPath: string) {
-    const res = await apiFetch<{ path: string; parent: string; entries: FileEntry[] }>(
-      `/api/files/list?path=${encodeURIComponent(targetPath)}`
-    );
-    setCurrentPath(res.path);
-    setParentPath(res.parent);
-    setEntries(res.entries);
-  }
+  const loadDir = useCallback(
+    async (targetPath: string) => {
+      try {
+        const res = await apiFetch<{ path: string; parent: string; entries: FileEntry[] }>(
+          `/api/files/list?path=${encodeURIComponent(targetPath)}`
+        );
+        setCurrentPath(res.path);
+        setParentPath(res.parent);
+        setEntries(res.entries);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Errore lettura directory");
+      }
+    },
+    [onToast]
+  );
 
   useEffect(() => {
     apiFetch<{ roots: FileRoot[] }>("/api/files/roots")
       .then((res) => {
         setRoots(res.roots);
-        if (res.roots.length > 0) loadDir(res.roots[0].path).catch(() => {});
+        if (res.roots.length > 0) void loadDir(res.roots[0].path);
       })
-      .catch(() => {});
+      .catch((err) => onToast(err instanceof Error ? err.message : "Errore lettura root"));
+  }, [loadDir, onToast]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setEditor(null);
+        setMkdirOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   async function openFile(entry: FileEntry) {
@@ -64,7 +83,8 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
   }
 
   async function saveEditor() {
-    if (!editor) return;
+    if (!editor || saving) return;
+    setSaving(true);
     try {
       await apiFetch("/api/files/write", {
         method: "PUT",
@@ -75,6 +95,8 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
       await loadDir(currentPath);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Errore salvataggio");
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -114,35 +136,38 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
     }
   }
 
-  async function handleConfirmDelete() {
+  async function handleConfirmDelete(stepUpToken?: string) {
     if (!deleteTarget) return;
-    try {
-      await apiFetch(`/api/files/delete?path=${encodeURIComponent(deleteTarget.path)}`, {
-        method: "DELETE",
-        confirmDestructive: true,
-      });
-      onToast(`Eliminato '${deleteTarget.name}'`);
-      setDeleteTarget(null);
-      await loadDir(currentPath);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Errore eliminazione");
-    }
+    await apiFetch(`/api/files/delete?path=${encodeURIComponent(deleteTarget.path)}`, {
+      method: "DELETE",
+      stepUpToken,
+    });
+    onToast(`Eliminato '${deleteTarget.name}'`);
+    setDeleteTarget(null);
+    await loadDir(currentPath);
   }
 
-  const isRoot = roots.some((r) => r.path === currentPath);
+  const isRoot = !currentPath || roots.some((r) => r.path === currentPath);
+  const activeRootId = roots
+    .filter((r) => {
+      const sep = r.path.includes("\\") ? "\\" : "/";
+      return currentPath === r.path || currentPath.startsWith(r.path + sep);
+    })
+    .sort((a, b) => b.path.length - a.path.length)[0]?.id;
 
   return (
     <div className="space-y-4">
       {/* Toolbar */}
       <div className="glass-panel rounded-[22px] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="inline-flex rounded-full glass-inner p-1">
+        <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
+          <div className="inline-flex flex-wrap rounded-full glass-inner p-1">
             {roots.map((r) => (
               <button
                 key={r.id}
-                onClick={() => loadDir(r.path)}
+                type="button"
+                onClick={() => void loadDir(r.path)}
                 className={`px-3 py-1 rounded-full transition-all ${
-                  currentPath.startsWith(r.path) ? "glass-pill text-white" : "text-zinc-400"
+                  activeRootId === r.id ? "glass-pill text-white" : "text-zinc-400"
                 }`}
               >
                 {r.name}
@@ -151,18 +176,21 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
           </div>
           {!isRoot && (
             <button
-              onClick={() => loadDir(parentPath)}
+              type="button"
+              onClick={() => void loadDir(parentPath)}
               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full glass-pill"
             >
               <ArrowUp className="w-3.5 h-3.5" />
               <span>Su</span>
             </button>
           )}
-          <span className="font-mono text-zinc-400 truncate max-w-md">{currentPath}</span>
+          <span className="font-mono text-zinc-400 truncate max-w-full sm:max-w-md">{currentPath}</span>
         </div>
 
         <div className="flex items-center gap-2 text-xs">
           <button
+            type="button"
+            data-testid="mkdir-open-btn"
             onClick={() => setMkdirOpen(true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill"
           >
@@ -178,77 +206,97 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
       </div>
 
       {/* Directory Listing */}
-      <div className="glass-panel rounded-[22px] overflow-x-auto">
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="border-b border-white/10 text-zinc-400">
-              <th className="py-3 px-5 font-medium">Nome</th>
-              <th className="py-3 px-4 font-medium">Dimensione</th>
-              <th className="py-3 px-4 font-medium">Modificato</th>
-              <th className="py-3 px-5 font-medium text-right">Azioni</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-white/10">
-            {entries.length === 0 ? (
-              <tr>
-                <td colSpan={4} className="py-8 text-center text-zinc-500">
-                  Cartella vuota.
-                </td>
+      <div className="glass-panel rounded-[22px] overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-white/10 text-zinc-400">
+                <th className="py-3 px-5 font-medium">Nome</th>
+                <th className="py-3 px-4 font-medium">Dimensione</th>
+                <th className="py-3 px-4 font-medium">Modificato</th>
+                <th className="py-3 px-5 font-medium text-right">Azioni</th>
               </tr>
-            ) : (
-              entries.map((e) => (
-                <tr key={e.path} className="hover:bg-white/[0.03] transition-colors">
-                  <td className="py-3 px-5">
-                    <button
-                      onClick={() => openFile(e)}
-                      className="inline-flex items-center gap-2.5 text-left hover:text-sky-300"
-                    >
-                      {e.is_dir ? (
-                        <Folder className="w-4 h-4 text-sky-400" />
-                      ) : (
-                        <FileText className="w-4 h-4 text-zinc-400" />
-                      )}
-                      <span className="font-mono font-medium">{e.name}</span>
-                    </button>
-                  </td>
-                  <td className="py-3 px-4 font-mono tabular-nums text-zinc-400">
-                    {e.is_dir ? "—" : formatBytes(e.size_bytes)}
-                  </td>
-                  <td className="py-3 px-4 font-mono text-zinc-400">
-                    {e.modified_at.replace("T", " ")}
-                  </td>
-                  <td className="py-3 px-5 text-right whitespace-nowrap space-x-1.5">
-                    {!e.is_dir && (
-                      <a
-                        href={`/api/files/download?path=${encodeURIComponent(e.path)}`}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill"
-                      >
-                        <Download className="w-3 h-3" />
-                        <span>Scarica</span>
-                      </a>
-                    )}
-                    <button
-                      onClick={() => setDeleteTarget(e)}
-                      className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+            </thead>
+            <tbody className="divide-y divide-white/10">
+              {entries.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-8 text-center text-zinc-500">
+                    Cartella vuota.
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+              ) : (
+                entries.map((e) => (
+                  <tr
+                    key={e.path}
+                    data-testid={`file-row-${e.name}`}
+                    className="hover:bg-white/[0.03] transition-colors"
+                  >
+                    <td className="py-3 px-5">
+                      <button
+                        type="button"
+                        onClick={() => void openFile(e)}
+                        className="inline-flex items-center gap-2.5 text-left hover:text-sky-300"
+                      >
+                        {e.is_dir ? (
+                          <Folder className="w-4 h-4 text-sky-400" />
+                        ) : (
+                          <FileText className="w-4 h-4 text-zinc-400" />
+                        )}
+                        <span className="font-mono font-medium">{e.name}</span>
+                      </button>
+                    </td>
+                    <td className="py-3 px-4 font-mono tabular-nums text-zinc-400">
+                      {e.is_dir ? "—" : formatBytes(e.size_bytes)}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-zinc-400">
+                      {e.modified_at.replace("T", " ")}
+                    </td>
+                    <td className="py-3 px-5 text-right whitespace-nowrap space-x-1.5">
+                      {!e.is_dir && (
+                        <a
+                          href={`/api/files/download?path=${encodeURIComponent(e.path)}`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>Scarica</span>
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Elimina ${e.name}`}
+                        data-testid={`delete-file-${e.name}`}
+                        onClick={() => setDeleteTarget(e)}
+                        className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       {/* Inline Editor Modal */}
       {editor && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Modifica ${editor.name}`}
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setEditor(null)} />
           <div className="relative z-10 w-full max-w-3xl rounded-[26px] glass-modal p-6 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="font-mono text-sm font-semibold truncate">{editor.path}</div>
-              <button onClick={() => setEditor(null)} className="p-1.5 rounded-full glass-pill">
+              <button
+                type="button"
+                aria-label="Chiudi editor"
+                onClick={() => setEditor(null)}
+                className="p-1.5 rounded-full glass-pill"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -256,18 +304,20 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
               rows={18}
               value={editor.content}
               onChange={(e) => setEditor({ ...editor, content: e.target.value })}
-              className="w-full p-4 rounded-2xl glass-inner font-mono text-xs text-zinc-100 focus:outline-none"
+              className="w-full p-4 rounded-2xl glass-inner font-mono text-xs text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
             />
             <div className="flex justify-end gap-2 text-xs">
-              <button onClick={() => setEditor(null)} className="px-4 py-2 rounded-full glass-pill">
+              <button type="button" onClick={() => setEditor(null)} className="px-4 py-2 rounded-full glass-pill">
                 Annulla
               </button>
               <button
-                onClick={saveEditor}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full glass-cta font-medium"
+                type="button"
+                disabled={saving}
+                onClick={() => void saveEditor()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full glass-cta font-medium disabled:opacity-50"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>Salva Modifiche</span>
+                <span>{saving ? "Salvataggio..." : "Salva Modifiche"}</span>
               </button>
             </div>
           </div>
@@ -276,7 +326,12 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
 
       {/* Mkdir Modal */}
       {mkdirOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Nuova Cartella"
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setMkdirOpen(false)} />
           <form onSubmit={handleMkdir} className="relative z-10 w-full max-w-sm rounded-[24px] glass-modal p-6 space-y-4">
             <h3 className="text-sm font-semibold">Nuova Cartella</h3>
@@ -286,7 +341,7 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
               placeholder="nome-cartella"
               value={mkdirName}
               onChange={(e) => setMkdirName(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-xs font-mono text-zinc-100 focus:outline-none"
+              className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-xs font-mono text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
             />
             <div className="flex justify-end gap-2 text-xs">
               <button type="button" onClick={() => setMkdirOpen(false)} className="px-3.5 py-2 rounded-full glass-pill">
@@ -305,6 +360,9 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
         title="Elimina File / Cartella"
         message={`Confermi l'eliminazione definitiva di '${deleteTarget?.name}'?`}
         confirmLabel="Elimina"
+        requireStepUp
+        stepUpAction="file_delete"
+        stepUpResource={deleteTarget?.path || "*"}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={handleConfirmDelete}
       />

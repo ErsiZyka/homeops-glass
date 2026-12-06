@@ -1,4 +1,4 @@
-import { Bell, Check, RefreshCw, X, AlertTriangle } from "lucide-react";
+import { Bell, Check, RefreshCw, X, AlertTriangle, Info } from "lucide-react";
 import type { AlertItem } from "../types";
 
 export function AlertsDrawer({
@@ -17,7 +17,13 @@ export function AlertsDrawer({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end sm:p-3.5">
+    <div
+      className="fixed inset-0 z-50 flex justify-end sm:p-3.5"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Centro Notifiche e Alert"
+      data-testid="alerts-drawer"
+    >
       <div className="fixed inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
       <div className="relative z-10 w-full max-w-md glass-modal sm:rounded-[24px] flex flex-col h-full overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-white/10">
@@ -32,13 +38,20 @@ export function AlertsDrawer({
           </div>
           <div className="flex items-center gap-2">
             <button
+              type="button"
+              aria-label="Valuta soglie ora"
               onClick={onEvaluate}
               className="p-2 rounded-full glass-pill text-zinc-300"
               title="Valuta soglie ora"
             >
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
-            <button onClick={onClose} className="p-2 rounded-full glass-pill">
+            <button
+              type="button"
+              aria-label="Chiudi centro notifiche"
+              onClick={onClose}
+              className="p-2 rounded-full glass-pill"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -57,11 +70,15 @@ export function AlertsDrawer({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <AlertTriangle
-                      className={`w-4 h-4 shrink-0 ${
-                        a.severity === "critical" ? "text-rose-400" : "text-amber-300"
-                      }`}
-                    />
+                    {a.severity === "info" ? (
+                      <Info className="w-4 h-4 shrink-0 text-sky-400" />
+                    ) : (
+                      <AlertTriangle
+                        className={`w-4 h-4 shrink-0 ${
+                          a.severity === "critical" ? "text-rose-400" : "text-amber-300"
+                        }`}
+                      />
+                    )}
                     <span className="text-xs font-semibold">{a.title}</span>
                   </div>
                   <span className="text-xs font-mono text-zinc-500">{a.source}</span>
@@ -72,6 +89,7 @@ export function AlertsDrawer({
                     {a.created_at.replace("T", " ")}
                   </span>
                   <button
+                    type="button"
                     onClick={() => onAck(a.id)}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill text-xs text-emerald-300"
                   >

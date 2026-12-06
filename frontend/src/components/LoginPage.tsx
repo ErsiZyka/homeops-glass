@@ -48,30 +48,34 @@ export function LoginPage({ onSuccess }: { onSuccess: (session: AuthSession) => 
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
-            <label className="block text-xs text-zinc-400">Username</label>
+            <label htmlFor="login-username" className="block text-xs text-zinc-400">Username</label>
             <input
+              id="login-username"
               type="text"
+              autoComplete="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               required
               autoFocus
-              className="w-full px-3.5 py-2.5 text-xs rounded-2xl glass-inner text-zinc-100 focus:outline-none focus:border-sky-400/60"
+              className="w-full px-3.5 py-2.5 text-xs rounded-2xl glass-inner text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
             />
           </div>
           <div className="space-y-1.5">
-            <label className="block text-xs text-zinc-400">Password</label>
+            <label htmlFor="login-password" className="block text-xs text-zinc-400">Password</label>
             <input
+              id="login-password"
               type="password"
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Password dal file .env"
               required
-              className="w-full px-3.5 py-2.5 text-xs rounded-2xl glass-inner text-zinc-100 focus:outline-none focus:border-sky-400/60"
+              className="w-full px-3.5 py-2.5 text-xs rounded-2xl glass-inner text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
             />
           </div>
 
           {error && (
-            <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-400/30 text-xs text-rose-200">
+            <div data-testid="login-error" className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-400/30 text-xs text-rose-200">
               {error}
             </div>
           )}

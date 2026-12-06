@@ -24,6 +24,7 @@ import {
   Tooltip,
 } from "recharts";
 import { GlassOrbIcon, MiniSparkline, StatusPill } from "../components/GlassPrimitives";
+import { safeHref } from "../lib/api";
 import type {
   AiStatus,
   CoolifyOverview,
@@ -485,9 +486,9 @@ export function OverviewPage({
             {(ops?.quick_links || []).slice(0, 4).map((l) => (
               <a
                 key={l.id}
-                href={l.url}
+                href={safeHref(l.url)}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="p-3 rounded-2xl glass-inner hover:bg-white/5 flex items-center justify-between gap-3 transition-colors"
               >
                 <div className="flex items-center gap-3 min-w-0">

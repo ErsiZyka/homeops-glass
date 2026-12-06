@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Database, Play, Globe, ExternalLink, Trash2, Plus, RotateCcw, HardDriveDownload, X } from "lucide-react";
-import { apiFetch } from "../lib/api";
+import { apiFetch, safeHref } from "../lib/api";
 import { GlassOrbIcon, StatusPill } from "../components/GlassPrimitives";
 import { ConfirmModal } from "../components/ConfirmModal";
 import type { OpsOverview, PlatformInfo } from "../types";
@@ -15,7 +15,7 @@ export function StorageOpsPage({
 }: {
   ops: OpsOverview | null;
   onRunBackup: (jobId: string) => Promise<void>;
-  onRestoreBackup: (jobId: string) => Promise<void>;
+  onRestoreBackup: (jobId: string, stepUpToken?: string) => Promise<void>;
   onAddLink: (payload: {
     name: string;
     url: string;
@@ -30,19 +30,36 @@ export function StorageOpsPage({
   const [url, setUrl] = useState("http://");
   const [category, setCategory] = useState("Siti Web");
   const [description, setDescription] = useState("");
+  const [submittingLink, setSubmittingLink] = useState(false);
 
   const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
+  const [runningJobId, setRunningJobId] = useState<string | null>(null);
+  const [creatingSnap, setCreatingSnap] = useState(false);
   const [confirmRestoreJob, setConfirmRestoreJob] = useState<{ id: string; name: string } | null>(null);
   const [confirmPlatformSnap, setConfirmPlatformSnap] = useState<string | null>(null);
+  const [confirmDeleteLink, setConfirmDeleteLink] = useState<{ id: string; name: string } | null>(null);
 
-  async function loadPlatform() {
-    const info = await apiFetch<PlatformInfo>("/api/platform/info");
-    setPlatformInfo(info);
-  }
+  const loadPlatform = useCallback(async () => {
+    try {
+      const info = await apiFetch<PlatformInfo>("/api/platform/info");
+      setPlatformInfo(info);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore info piattaforma");
+    }
+  }, [onToast]);
 
   useEffect(() => {
-    loadPlatform().catch(() => {});
-  }, []);
+    void loadPlatform();
+  }, [loadPlatform]);
+
+  useEffect(() => {
+    if (!linkModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLinkModal(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [linkModal]);
 
   if (!ops) {
     return (
@@ -54,36 +71,53 @@ export function StorageOpsPage({
 
   async function submitLink(e: React.FormEvent) {
     e.preventDefault();
-    await onAddLink({ name, url, category, description });
-    setLinkModal(false);
-    setName("");
-    setUrl("http://");
-    setDescription("");
+    if (submittingLink) return;
+    setSubmittingLink(true);
+    try {
+      await onAddLink({ name, url, category, description });
+      setLinkModal(false);
+      setName("");
+      setUrl("http://");
+      setDescription("");
+    } catch {
+      // handled by toast in parent
+    } finally {
+      setSubmittingLink(false);
+    }
+  }
+
+  async function handleRun(jobId: string) {
+    setRunningJobId(jobId);
+    try {
+      await onRunBackup(jobId);
+    } finally {
+      setRunningJobId(null);
+    }
   }
 
   async function handleCreatePlatformSnapshot() {
+    if (creatingSnap) return;
+    setCreatingSnap(true);
     try {
       const res = await apiFetch<{ name: string }>("/api/platform/snapshot", { method: "POST" });
       onToast(`Snapshot creato: ${res.name}`);
       await loadPlatform();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Errore snapshot");
+    } finally {
+      setCreatingSnap(false);
     }
   }
 
-  async function handleRestorePlatformSnapshot(snapName: string) {
-    try {
-      await apiFetch("/api/platform/restore", {
-        method: "POST",
-        confirmDestructive: true,
-        body: JSON.stringify({ name: snapName }),
-      });
-      onToast(`Piattaforma ripristinata da ${snapName}`);
-      setConfirmPlatformSnap(null);
-      await loadPlatform();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Errore ripristino");
-    }
+  async function handleRestorePlatformSnapshot(snapName: string, stepUpToken?: string) {
+    await apiFetch("/api/platform/restore", {
+      method: "POST",
+      stepUpToken,
+      body: JSON.stringify({ name: snapName }),
+    });
+    onToast(`Piattaforma ripristinata da ${snapName}`);
+    setConfirmPlatformSnap(null);
+    await loadPlatform();
   }
 
   const segmentColor: Record<string, string> = {
@@ -96,7 +130,7 @@ export function StorageOpsPage({
   return (
     <div className="space-y-5">
       {/* Database Health Cards */}
-      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
         {ops.databases.map((db) => (
           <div
             key={db.name}
@@ -157,53 +191,66 @@ export function StorageOpsPage({
       </section>
 
       {/* Backup & Restore Jobs Table */}
-      <section className="glass-panel rounded-[22px] overflow-x-auto">
-        <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between">
+      <section className="glass-panel rounded-[22px] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/10 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold tracking-tight">Job di Backup & Ripristino</h2>
           <span className="text-xs text-zinc-400">Scheduler APScheduler attivo</span>
         </div>
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="border-b border-white/10 text-zinc-400">
-              <th className="py-3 px-5 font-medium">Job</th>
-              <th className="py-3 px-4 font-medium">Pianificazione</th>
-              <th className="py-3 px-4 font-medium">Ultimo Run</th>
-              <th className="py-3 px-5 font-medium text-right">Azioni</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-white/10">
-            {ops.backups.map((b) => (
-              <tr key={b.id}>
-                <td className="py-3.5 px-5">
-                  <div className="font-medium">{b.name}</div>
-                  <div className="text-xs text-zinc-400">{b.database_type}</div>
-                </td>
-                <td className="py-3.5 px-4 text-zinc-400">{b.schedule}</td>
-                <td className="py-3.5 px-4 font-mono tabular-nums">
-                  {b.last_run ? b.last_run.slice(0, 19).replace("T", " ") : "Mai"} · {b.last_size_mb} MB
-                </td>
-                <td className="py-3.5 px-5 text-right whitespace-nowrap">
-                  <div className="inline-flex items-center gap-1.5">
-                    <button
-                      onClick={() => onRunBackup(b.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill"
-                    >
-                      <Play className="w-3 h-3" />
-                      <span>Esegui</span>
-                    </button>
-                    <button
-                      onClick={() => setConfirmRestoreJob({ id: b.id, name: b.name })}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill text-amber-200"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Ripristina</span>
-                    </button>
-                  </div>
-                </td>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-white/10 text-zinc-400">
+                <th className="py-3 px-5 font-medium">Job</th>
+                <th className="py-3 px-4 font-medium">Pianificazione</th>
+                <th className="py-3 px-4 font-medium">Ultimo Run</th>
+                <th className="py-3 px-5 font-medium text-right">Azioni</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-white/10">
+              {ops.backups.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-8 text-center text-zinc-500">
+                    Nessun job di backup configurato.
+                  </td>
+                </tr>
+              ) : (
+                ops.backups.map((b) => (
+                  <tr key={b.id}>
+                    <td className="py-3.5 px-5">
+                      <div className="font-medium">{b.name}</div>
+                      <div className="text-xs text-zinc-400">{b.database_type}</div>
+                    </td>
+                    <td className="py-3.5 px-4 text-zinc-400">{b.schedule}</td>
+                    <td className="py-3.5 px-4 font-mono tabular-nums">
+                      {b.last_run ? b.last_run.slice(0, 19).replace("T", " ") : "Mai"} · {b.last_size_mb} MB
+                    </td>
+                    <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={runningJobId === b.id}
+                          onClick={() => void handleRun(b.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill disabled:opacity-50"
+                        >
+                          <Play className="w-3 h-3" />
+                          <span>{runningJobId === b.id ? "In corso..." : "Esegui"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRestoreJob({ id: b.id, name: b.name })}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill text-amber-200"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Ripristina</span>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
 
       {/* Platform Snapshot & Maintenance */}
@@ -219,11 +266,13 @@ export function StorageOpsPage({
               </p>
             </div>
             <button
-              onClick={handleCreatePlatformSnapshot}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full glass-cta text-xs font-medium"
+              type="button"
+              disabled={creatingSnap}
+              onClick={() => void handleCreatePlatformSnapshot()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full glass-cta text-xs font-medium disabled:opacity-50"
             >
               <HardDriveDownload className="w-3.5 h-3.5" />
-              <span>Crea Snapshot Ora</span>
+              <span>{creatingSnap ? "Salvataggio..." : "Crea Snapshot Ora"}</span>
             </button>
           </div>
           {platformInfo.snapshots.length > 0 && (
@@ -238,6 +287,7 @@ export function StorageOpsPage({
                     <div className="text-zinc-400 font-mono">{s.size_kb} KB</div>
                   </div>
                   <button
+                    type="button"
                     onClick={() => setConfirmPlatformSnap(s.name)}
                     className="px-3 py-1 rounded-full glass-pill text-amber-200 shrink-0"
                   >
@@ -252,11 +302,12 @@ export function StorageOpsPage({
 
       {/* Quick Links */}
       <section className="glass-panel rounded-[22px] p-5 space-y-3.5">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold tracking-tight">
             Quick Links (Coolify, Siti Web, API)
           </h2>
           <button
+            type="button"
             onClick={() => setLinkModal(true)}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full glass-pill text-xs"
           >
@@ -265,40 +316,54 @@ export function StorageOpsPage({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {ops.quick_links.map((l) => (
-            <div
-              key={l.id}
-              className="p-3.5 rounded-2xl glass-inner flex items-center justify-between gap-2"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <GlassOrbIcon accent="#38bdf8">
-                  <Globe className="w-4 h-4" />
-                </GlassOrbIcon>
-                <div className="min-w-0">
-                  <div className="text-xs font-medium truncate">{l.name}</div>
-                  <div className="text-xs text-zinc-400 font-mono truncate">{l.url}</div>
+        {ops.quick_links.length === 0 ? (
+          <div className="p-4 rounded-2xl glass-inner text-center text-xs text-zinc-500">
+            Nessun Quick Link configurato.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+            {ops.quick_links.map((l) => {
+              const href = safeHref(l.url);
+              return (
+                <div
+                  key={l.id}
+                  className="p-3.5 rounded-2xl glass-inner flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <GlassOrbIcon accent="#38bdf8">
+                      <Globe className="w-4 h-4" />
+                    </GlassOrbIcon>
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium truncate">{l.name}</div>
+                      <div className="text-xs text-zinc-400 font-mono truncate">{l.url}</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {href && (
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={`Apri ${l.name}`}
+                        className="p-1.5 rounded-full glass-pill text-zinc-300"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Elimina link ${l.name}`}
+                      onClick={() => setConfirmDeleteLink({ id: l.id, name: l.name })}
+                      className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <a
-                  href={l.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="p-1.5 rounded-full glass-pill text-zinc-300"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-                <button
-                  onClick={() => onDeleteLink(l.id)}
-                  className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       <ConfirmModal
@@ -306,9 +371,12 @@ export function StorageOpsPage({
         title="Ripristina Backup"
         message={`Vuoi ripristinare l'ultimo archivio per '${confirmRestoreJob?.name}'? Verrà creata una copia di sicurezza prima della sovrascrittura.`}
         confirmLabel="Ripristina Backup"
+        requireStepUp
+        stepUpAction="backup_restore"
+        stepUpResource={confirmRestoreJob?.id || "*"}
         onCancel={() => setConfirmRestoreJob(null)}
-        onConfirm={async () => {
-          if (confirmRestoreJob) await onRestoreBackup(confirmRestoreJob.id);
+        onConfirm={async (tok) => {
+          if (confirmRestoreJob) await onRestoreBackup(confirmRestoreJob.id, tok);
           setConfirmRestoreJob(null);
         }}
       />
@@ -318,12 +386,36 @@ export function StorageOpsPage({
         title="Ripristina Snapshot Piattaforma"
         message={`Confermi il ripristino del database MI9 Control dallo snapshot '${confirmPlatformSnap}'?`}
         confirmLabel="Ripristina Snapshot"
+        requireStepUp
+        stepUpAction="platform_restore"
+        stepUpResource="*"
         onCancel={() => setConfirmPlatformSnap(null)}
-        onConfirm={() => confirmPlatformSnap && handleRestorePlatformSnapshot(confirmPlatformSnap)}
+        onConfirm={(tok) =>
+          confirmPlatformSnap ? handleRestorePlatformSnapshot(confirmPlatformSnap, tok) : undefined
+        }
+      />
+
+      <ConfirmModal
+        open={Boolean(confirmDeleteLink)}
+        title="Elimina Quick Link"
+        message={`Rimuovere '${confirmDeleteLink?.name}' dagli accessi rapidi?`}
+        confirmLabel="Elimina Link"
+        onCancel={() => setConfirmDeleteLink(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteLink) return;
+          const id = confirmDeleteLink.id;
+          setConfirmDeleteLink(null);
+          await onDeleteLink(id);
+        }}
       />
 
       {linkModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Nuovo Quick Link"
+        >
           <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setLinkModal(false)} />
           <form
             onSubmit={submitLink}
@@ -331,7 +423,12 @@ export function StorageOpsPage({
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">Nuovo Quick Link</h3>
-              <button type="button" onClick={() => setLinkModal(false)} className="p-1.5 rounded-full glass-pill">
+              <button
+                type="button"
+                aria-label="Chiudi modale link"
+                onClick={() => setLinkModal(false)}
+                className="p-1.5 rounded-full glass-pill"
+              >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -351,6 +448,7 @@ export function StorageOpsPage({
                 className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
               />
               <select
+                aria-label="Categoria Quick Link"
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
@@ -368,8 +466,12 @@ export function StorageOpsPage({
                 className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none"
               />
             </div>
-            <button type="submit" className="w-full py-2.5 rounded-full glass-cta text-xs font-medium">
-              Aggiungi Link
+            <button
+              type="submit"
+              disabled={submittingLink}
+              className="w-full py-2.5 rounded-full glass-cta text-xs font-medium disabled:opacity-50"
+            >
+              {submittingLink ? "Salvataggio..." : "Aggiungi Link"}
             </button>
           </form>
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Sparkles, Zap } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import { GlassOrbIcon } from "../components/GlassPrimitives";
@@ -6,6 +6,7 @@ import type { AiStatus } from "../types";
 
 export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
   const [ai, setAi] = useState<AiStatus | null>(null);
+  const [loadError, setLoadError] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
   const [prompt, setPrompt] = useState(
     "Analizza il margine RAM disponibile su MI9 con i servizi 24/7 attivi."
@@ -17,17 +18,23 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
     tokens_per_sec: number | null;
   } | null>(null);
 
-  async function refresh() {
-    const data = await apiFetch<AiStatus>("/api/ai/status");
-    setAi(data);
-    if (!selectedModel && data.installed_models.length > 0) {
-      setSelectedModel(data.installed_models[0].name);
+  const refresh = useCallback(async () => {
+    setLoadError("");
+    try {
+      const data = await apiFetch<AiStatus>("/api/ai/status");
+      setAi(data);
+      setSelectedModel((cur) => {
+        if (cur && data.installed_models.some((m) => m.name === cur)) return cur;
+        return data.installed_models.length > 0 ? data.installed_models[0].name : "";
+      });
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Errore connessione a Ollama locale");
     }
-  }
+  }, []);
 
   useEffect(() => {
-    refresh().catch(() => {});
-  }, []);
+    void refresh();
+  }, [refresh]);
 
   async function handleUnload(model: string) {
     try {
@@ -43,7 +50,7 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
   }
 
   async function handleTest() {
-    if (!selectedModel || !prompt.trim()) return;
+    if (!selectedModel || !prompt.trim() || !ai?.online || testing) return;
     setTesting(true);
     try {
       const res = await apiFetch<{
@@ -63,6 +70,17 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
     }
   }
 
+  if (loadError && !ai) {
+    return (
+      <div className="glass-panel rounded-[22px] p-8 text-center space-y-3 text-xs">
+        <div className="text-rose-300">{loadError}</div>
+        <button type="button" onClick={() => void refresh()} className="px-4 py-1.5 rounded-full glass-pill">
+          Riprova
+        </button>
+      </div>
+    );
+  }
+
   if (!ai) {
     return (
       <div className="glass-panel rounded-[22px] p-8 text-center text-xs text-zinc-400">
@@ -72,10 +90,11 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
   }
 
   const budget = ai.memory_budget;
+  const totalGb = Math.max(1, budget.total_gb);
   const r = 46;
   const c = 2 * Math.PI * r;
-  const osArc = (budget.os_and_containers_gb / budget.total_gb) * c;
-  const aiArc = (budget.ai_loaded_gb / budget.total_gb) * c;
+  const osArc = (budget.os_and_containers_gb / totalGb) * c;
+  const aiArc = (budget.ai_loaded_gb / totalGb) * c;
 
   return (
     <div className="space-y-5">
@@ -185,7 +204,8 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
                     </div>
                   </div>
                   <button
-                    onClick={() => handleUnload(m.name)}
+                    type="button"
+                    onClick={() => void handleUnload(m.name)}
                     className="px-3 py-1.5 rounded-full glass-pill text-xs shrink-0"
                   >
                     Scarica
@@ -198,20 +218,26 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
           <div className="space-y-2.5">
             <h2 className="text-sm font-semibold tracking-tight">Catalogo Modelli Installati</h2>
             <div className="divide-y divide-white/10 rounded-2xl glass-inner overflow-hidden">
-              {ai.installed_models.map((m) => (
-                <div key={m.name} className="px-4 py-3 flex items-center justify-between text-xs">
-                  <span className="font-mono font-medium">{m.name}</span>
-                  <div className="flex items-center gap-2 font-mono tabular-nums">
-                    <span className="px-2 py-0.5 rounded-full glass-pill text-zinc-400">
-                      {m.parameter_size}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full glass-pill text-zinc-400">
-                      {m.quantization}
-                    </span>
-                    <span>{m.size_gb} GB</span>
-                  </div>
+              {ai.installed_models.length === 0 ? (
+                <div className="px-4 py-6 text-center text-xs text-zinc-500">
+                  Nessun modello Ollama locale installato o servizio offline.
                 </div>
-              ))}
+              ) : (
+                ai.installed_models.map((m) => (
+                  <div key={m.name} className="px-4 py-3 flex items-center justify-between text-xs gap-2">
+                    <span className="font-mono font-medium truncate">{m.name}</span>
+                    <div className="flex items-center gap-2 font-mono tabular-nums shrink-0">
+                      <span className="px-2 py-0.5 rounded-full glass-pill text-zinc-400">
+                        {m.parameter_size}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full glass-pill text-zinc-400">
+                        {m.quantization}
+                      </span>
+                      <span>{m.size_gb} GB</span>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>
@@ -219,22 +245,29 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
         {/* Prompt Playground */}
         <div className="glass-panel rounded-[22px] p-5 flex flex-col justify-between space-y-4">
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold tracking-tight">Playground Prompt Locale</h2>
-              <span className="text-xs font-mono px-2.5 py-0.5 rounded-full glass-inner text-zinc-400">
+              <span className="text-xs font-mono px-2.5 py-0.5 rounded-full glass-inner text-zinc-400 truncate max-w-full">
                 {ai.endpoint}
               </span>
             </div>
             <select
+              aria-label="Modello Ollama"
               value={selectedModel}
               onChange={(e) => setSelectedModel(e.target.value)}
               className="w-full px-3.5 py-2 text-xs rounded-2xl glass-inner text-zinc-100 font-mono focus:outline-none"
             >
-              {ai.installed_models.map((m) => (
-                <option key={m.name} value={m.name} className="bg-zinc-900">
-                  {m.name} ({m.size_gb} GB)
+              {ai.installed_models.length === 0 ? (
+                <option value="" disabled className="bg-zinc-900">
+                  Nessun modello disponibile
                 </option>
-              ))}
+              ) : (
+                ai.installed_models.map((m) => (
+                  <option key={m.name} value={m.name} className="bg-zinc-900">
+                    {m.name} ({m.size_gb} GB)
+                  </option>
+                ))
+              )}
             </select>
             <textarea
               rows={3}
@@ -243,9 +276,10 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
               className="w-full px-3.5 py-2.5 text-xs rounded-2xl glass-inner text-zinc-100 focus:outline-none"
             />
             <button
-              onClick={handleTest}
-              disabled={testing}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-full glass-cta text-xs font-medium disabled:opacity-60"
+              type="button"
+              onClick={() => void handleTest()}
+              disabled={testing || !ai.online || !selectedModel || !prompt.trim()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-full glass-cta text-xs font-medium disabled:opacity-50"
             >
               <Zap className="w-3.5 h-3.5" />
               <span>{testing ? "Generazione in corso..." : "Esegui su Ollama locale"}</span>

@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
-import { KeyRound, ShieldCheck, Trash2, Copy, Check, Plus, FileCode } from "lucide-react";
-import { apiFetch } from "../lib/api";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { KeyRound, ShieldCheck, Trash2, Copy, Check, Plus, FileCode, RefreshCw } from "lucide-react";
+import { apiFetch, copyToClipboard } from "../lib/api";
 import { GlassOrbIcon } from "../components/GlassPrimitives";
+import { ConfirmModal } from "../components/ConfirmModal";
 import type { AgentTokenMeta, AuditLogEntry } from "../types";
 
 export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void }) {
@@ -20,26 +21,45 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
     "logs:read",
   ]);
   const [revealedToken, setRevealedToken] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [formError, setFormError] = useState("");
+  const [revokeTarget, setRevokeTarget] = useState<AgentTokenMeta | null>(null);
 
+  const [auditActor, setAuditActor] = useState("");
+  const [auditAction, setAuditAction] = useState("");
   const [mcpTab, setMcpTab] = useState<"codex" | "opencode" | "pi" | "cli">("codex");
+  const copyTimerRef = useRef<number | null>(null);
 
-  async function loadAll() {
-    const [scRes, tokRes, audRes] = await Promise.all([
-      apiFetch<{ scopes: string[] }>("/api/security/scopes"),
-      apiFetch<{ tokens: AgentTokenMeta[] }>("/api/security/tokens"),
-      apiFetch<{ logs: AuditLogEntry[] }>("/api/security/audit?limit=50"),
-    ]);
-    setScopes(scRes.scopes);
-    setTokens(tokRes.tokens);
-    setAudits(audRes.logs);
-  }
+  const loadAll = useCallback(
+    async (actorFilter = auditActor, actionFilter = auditAction) => {
+      try {
+        const params = new URLSearchParams({ limit: "60" });
+        if (actorFilter.trim()) params.set("actor", actorFilter.trim());
+        if (actionFilter.trim()) params.set("action", actionFilter.trim());
+        const [scRes, tokRes, audRes] = await Promise.all([
+          apiFetch<{ scopes: string[] }>("/api/security/scopes"),
+          apiFetch<{ tokens: AgentTokenMeta[] }>("/api/security/tokens"),
+          apiFetch<{ logs: AuditLogEntry[] }>(`/api/security/audit?${params.toString()}`),
+        ]);
+        setScopes(scRes.scopes);
+        setTokens(tokRes.tokens);
+        setAudits(audRes.logs);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Errore caricamento sicurezza/audit");
+      }
+    },
+    [auditActor, auditAction, onToast]
+  );
 
   useEffect(() => {
-    loadAll().catch(() => {});
+    void loadAll("", "");
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
   }, []);
 
   function toggleScope(sc: string) {
+    setFormError("");
     setSelectedScopes((prev) =>
       prev.includes(sc) ? prev.filter((x) => x !== sc) : [...prev, sc]
     );
@@ -47,7 +67,15 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
 
   async function handleCreateToken(e: React.FormEvent) {
     e.preventDefault();
-    if (!tokName.trim() || selectedScopes.length === 0) return;
+    setFormError("");
+    if (tokName.trim().length < 2) {
+      setFormError("Inserisci un nome agente di almeno 2 caratteri.");
+      return;
+    }
+    if (selectedScopes.length === 0) {
+      setFormError("Seleziona almeno uno scope per il token.");
+      return;
+    }
     try {
       const res = await apiFetch<{ token: string; meta: AgentTokenMeta }>(
         "/api/security/tokens",
@@ -65,27 +93,30 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
     }
   }
 
-  async function handleRevoke(id: string) {
-    try {
-      await apiFetch(`/api/security/tokens/${id}`, { method: "DELETE" });
-      onToast("Token revocato");
-      await loadAll();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Errore revoca token");
-    }
+  async function confirmRevoke(id: string, stepUpToken?: string) {
+    await apiFetch(`/api/security/tokens/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      stepUpToken,
+    });
+    onToast("Token revocato");
+    setRevokeTarget(null);
+    await loadAll();
   }
 
   const origin = typeof window !== "undefined" ? window.location.origin : "http://IP-MI9:8088";
   const tokenPreview = revealedToken || "SOSTITUISCI_CON_TOKEN_GENERATO";
 
   const mcpSnippets: Record<typeof mcpTab, string> = {
-    codex: `[mcp_servers.mi9_control]\ncommand = "python3"\nargs = ["/srv/projects/dashboard-server/mcp_server/mi9_mcp_server.py"]\n\n[mcp_servers.mi9_control.env]\nMI9_URL = "${origin}"\nMI9_API_KEY = "${tokenPreview}"`,
+    codex: `[mcp_servers.mi9_control]\ncommand = "/opt/mi9-control/backend/.venv/bin/python"\nargs = ["/opt/mi9-control/mcp_server/mi9_mcp_server.py"]\n\n[mcp_servers.mi9_control.env]\nMI9_URL = "${origin}"\nMI9_API_KEY = "${tokenPreview}"`,
     opencode: JSON.stringify(
       {
         mcp: {
           "mi9-control": {
             type: "local",
-            command: ["python3", "/srv/projects/dashboard-server/mcp_server/mi9_mcp_server.py"],
+            command: [
+              "/opt/mi9-control/backend/.venv/bin/python",
+              "/opt/mi9-control/mcp_server/mi9_mcp_server.py",
+            ],
             environment: { MI9_URL: origin, MI9_API_KEY: tokenPreview },
             enabled: true,
           },
@@ -98,8 +129,8 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
       {
         mcpServers: {
           "mi9-control": {
-            command: "python3",
-            args: ["/srv/projects/dashboard-server/mcp_server/mi9_mcp_server.py"],
+            command: "/opt/mi9-control/backend/.venv/bin/python",
+            args: ["/opt/mi9-control/mcp_server/mi9_mcp_server.py"],
             env: { MI9_URL: origin, MI9_API_KEY: tokenPreview },
           },
         },
@@ -107,32 +138,41 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
       null,
       2
     ),
-    cli: `export MI9_URL="${origin}"\nexport MI9_API_KEY="${tokenPreview}"\npython3 cli/mi9ctl.py profile\npython3 cli/mi9ctl.py push ./mio-progetto --slug mio-progetto --mem-mb 512`,
+    cli: `export MI9_URL="${origin}"\nexport MI9_API_KEY="${tokenPreview}"\npython3 cli/mi9ctl.py profile\npython3 cli/mi9ctl.py doctor\npython3 cli/mi9ctl.py push ./mio-progetto --slug mio-progetto --mem-mb 512`,
   };
 
-  function copySnippet(text: string) {
-    navigator.clipboard?.writeText(text);
-    setCopied(true);
+  async function copySnippet(id: string, text: string) {
+    const ok = await copyToClipboard(text);
+    if (!ok) {
+      onToast("Copia negli appunti non riuscita");
+      return;
+    }
+    setCopiedId(id);
     onToast("Copiato negli appunti");
-    setTimeout(() => setCopied(false), 1500);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
   }
 
   return (
     <div className="space-y-5">
       {/* Revealed One-Time Token Alert */}
       {revealedToken && (
-        <div className="glass-panel rounded-[22px] p-4 border border-emerald-400/40 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="space-y-1">
+        <div
+          data-testid="revealed-token-banner"
+          className="glass-panel rounded-[22px] p-4 border border-emerald-400/40 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="space-y-1 min-w-0">
             <div className="font-semibold text-emerald-300">
               Copia subito il token agente (mostrato una sola volta):
             </div>
             <div className="font-mono text-zinc-100 select-all break-all">{revealedToken}</div>
           </div>
           <button
-            onClick={() => copySnippet(revealedToken)}
+            type="button"
+            onClick={() => void copySnippet("revealed", revealedToken)}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full glass-cta font-medium"
           >
-            {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedId === "revealed" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
             <span>Copia Token</span>
           </button>
         </div>
@@ -157,13 +197,17 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
 
           <input
             required
+            minLength={2}
             placeholder="Nome agente (es. Codex, OpenCode, DeepSeek)"
             value={tokName}
-            onChange={(e) => setTokName(e.target.value)}
-            className="w-full px-3.5 py-2.5 text-xs rounded-2xl glass-inner text-zinc-100 focus:outline-none"
+            onChange={(e) => {
+              setTokName(e.target.value);
+              setFormError("");
+            }}
+            className="w-full px-3.5 py-2.5 text-xs rounded-2xl glass-inner text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
           />
 
-          <div className="grid grid-cols-2 gap-1.5 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
             {scopes.map((sc) => (
               <label
                 key={sc}
@@ -180,9 +224,16 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
             ))}
           </div>
 
+          {formError && (
+            <div className="text-xs text-rose-300 bg-rose-500/15 border border-rose-400/30 rounded-xl px-3 py-2">
+              {formError}
+            </div>
+          )}
+
           <button
             type="submit"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full glass-cta text-xs font-medium"
+            disabled={selectedScopes.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full glass-cta text-xs font-medium disabled:opacity-50"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Genera Token Revocabile</span>
@@ -203,6 +254,7 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
               tokens.map((t) => (
                 <div
                   key={t.id}
+                  data-testid={`token-row-${t.name}`}
                   className="p-3 rounded-2xl glass-inner flex items-center justify-between gap-2 text-xs"
                 >
                   <div className="min-w-0 space-y-0.5">
@@ -221,7 +273,8 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
                   </div>
                   {!t.revoked && (
                     <button
-                      onClick={() => handleRevoke(t.id)}
+                      type="button"
+                      onClick={() => setRevokeTarget(t)}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill text-rose-200 shrink-0"
                     >
                       <Trash2 className="w-3 h-3" />
@@ -244,7 +297,7 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
               Configurazioni MCP & CLI pronte per i tuoi Agenti
             </h2>
           </div>
-          <div className="inline-flex rounded-full glass-inner p-1 text-xs">
+          <div className="inline-flex flex-wrap max-w-full rounded-full glass-inner p-1 text-xs">
             {(
               [
                 ["codex", "Codex TOML"],
@@ -255,6 +308,7 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
             ).map(([k, lbl]) => (
               <button
                 key={k}
+                type="button"
                 onClick={() => setMcpTab(k)}
                 className={`px-3 py-1 rounded-full ${
                   mcpTab === k ? "glass-pill text-white" : "text-zinc-400"
@@ -271,62 +325,111 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
             {mcpSnippets[mcpTab]}
           </pre>
           <button
-            onClick={() => copySnippet(mcpSnippets[mcpTab])}
+            type="button"
+            onClick={() => void copySnippet("snippet", mcpSnippets[mcpTab])}
             className="absolute top-3 right-3 inline-flex items-center gap-1 px-3 py-1 rounded-full glass-pill text-xs"
           >
-            {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+            {copiedId === "snippet" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
             <span>Copia</span>
           </button>
         </div>
       </section>
 
       {/* Audit Log Table */}
-      <section className="glass-panel rounded-[22px] overflow-x-auto">
-        <div className="px-5 py-3.5 border-b border-white/10 flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-emerald-400" />
-          <h2 className="text-sm font-semibold tracking-tight">
-            Audit Log Operazioni (Admin & Agenti AI)
-          </h2>
+      <section className="glass-panel rounded-[22px] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <h2 className="text-sm font-semibold tracking-tight">
+              Audit Log Operazioni (Admin & Agenti AI)
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <input
+              type="text"
+              placeholder="Attore..."
+              value={auditActor}
+              onChange={(e) => setAuditActor(e.target.value)}
+              className="px-3 py-1.5 rounded-full glass-inner font-mono text-zinc-100 w-28 sm:w-36 focus:outline-none"
+            />
+            <input
+              type="text"
+              placeholder="Azione..."
+              value={auditAction}
+              onChange={(e) => setAuditAction(e.target.value)}
+              className="px-3 py-1.5 rounded-full glass-inner font-mono text-zinc-100 w-28 sm:w-36 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => void loadAll(auditActor, auditAction)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full glass-pill"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Filtra</span>
+            </button>
+          </div>
         </div>
-        <table className="w-full text-left border-collapse text-xs">
-          <thead>
-            <tr className="border-b border-white/10 text-zinc-400">
-              <th className="py-2.5 px-5 font-medium">Timestamp</th>
-              <th className="py-2.5 px-4 font-medium">Attore</th>
-              <th className="py-2.5 px-4 font-medium">Azione</th>
-              <th className="py-2.5 px-4 font-medium">Risorsa</th>
-              <th className="py-2.5 px-5 font-medium">Esito</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-white/10">
-            {audits.map((a) => (
-              <tr key={a.id} className="hover:bg-white/[0.03]">
-                <td className="py-2.5 px-5 font-mono text-zinc-400">
-                  {a.timestamp.replace("T", " ")}
-                </td>
-                <td className="py-2.5 px-4 font-mono">
-                  {a.actor} <span className="text-zinc-500">({a.actor_type})</span>
-                </td>
-                <td className="py-2.5 px-4 font-mono text-sky-300">{a.action}</td>
-                <td className="py-2.5 px-4 font-mono truncate max-w-xs">{a.resource}</td>
-                <td className="py-2.5 px-5 font-mono">
-                  <span
-                    className={
-                      a.status === "ok"
-                        ? "text-emerald-300"
-                        : a.status === "denied" || a.status === "failed"
-                          ? "text-rose-300"
-                          : "text-amber-300"
-                    }
-                  >
-                    {a.status}
-                  </span>
-                </td>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-white/10 text-zinc-400">
+                <th className="py-2.5 px-5 font-medium">Timestamp</th>
+                <th className="py-2.5 px-4 font-medium">Attore</th>
+                <th className="py-2.5 px-4 font-medium">Azione</th>
+                <th className="py-2.5 px-4 font-medium">Risorsa</th>
+                <th className="py-2.5 px-5 font-medium">Esito</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="divide-y divide-white/10">
+              {audits.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-8 text-center text-zinc-500">
+                    Nessuna operazione trovata nell'Audit Log.
+                  </td>
+                </tr>
+              ) : (
+                audits.map((a) => (
+                  <tr key={a.id} className="hover:bg-white/[0.03]">
+                    <td className="py-2.5 px-5 font-mono text-zinc-400">
+                      {a.timestamp.replace("T", " ")}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono">
+                      {a.actor} <span className="text-zinc-500">({a.actor_type})</span>
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-sky-300">{a.action}</td>
+                    <td className="py-2.5 px-4 font-mono truncate max-w-xs">{a.resource}</td>
+                    <td className="py-2.5 px-5 font-mono">
+                      <span
+                        className={
+                          a.status === "ok"
+                            ? "text-emerald-300"
+                            : a.status === "denied" || a.status === "failed"
+                              ? "text-rose-300"
+                              : "text-amber-300"
+                        }
+                      >
+                        {a.status}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
+
+      <ConfirmModal
+        open={Boolean(revokeTarget)}
+        title="Revoca Token Agente"
+        message={`Confermi la revoca definitiva del token '${revokeTarget?.name}' (${revokeTarget?.prefix}…)? Gli agenti che lo usano perderanno subito l'accesso.`}
+        confirmLabel="Revoca Token"
+        requireStepUp
+        stepUpAction="token_revoke"
+        stepUpResource={revokeTarget?.id || "*"}
+        onCancel={() => setRevokeTarget(null)}
+        onConfirm={(tok) => (revokeTarget ? confirmRevoke(revokeTarget.id, tok) : undefined)}
+      />
     </div>
   );
 }

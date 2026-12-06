@@ -1,42 +1,102 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Cpu, Monitor, MemoryStick, Shield, Terminal, Copy, Check } from "lucide-react";
-import { apiFetch } from "../lib/api";
+import { apiFetch, copyToClipboard } from "../lib/api";
 import { GlassOrbIcon } from "../components/GlassPrimitives";
 import type { HardwareSpecsResponse } from "../types";
 
 export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
   const [data, setData] = useState<HardwareSpecsResponse | null>(null);
+  const [loadError, setLoadError] = useState("");
   const [copied, setCopied] = useState(false);
 
-  useEffect(() => {
-    apiFetch<HardwareSpecsResponse>("/api/system/specs")
-      .then(setData)
-      .catch(() => {});
+  const noteTimersRef = useRef<Record<string, number>>({});
+  const copyTimerRef = useRef<number | null>(null);
+
+  const loadSpecs = useCallback(async () => {
+    setLoadError("");
+    try {
+      const res = await apiFetch<HardwareSpecsResponse>("/api/system/specs");
+      setData(res);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Errore caricamento specifiche MI9");
+    }
   }, []);
 
-  async function saveChecklist(itemId: string, verified: boolean, notes: string) {
+  useEffect(() => {
+    void loadSpecs();
+    return () => {
+      Object.values(noteTimersRef.current).forEach((t) => window.clearTimeout(t));
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    };
+  }, [loadSpecs]);
+
+  async function persistChecklist(
+    itemId: string,
+    verified: boolean,
+    notes: string,
+    prevSnapshot: HardwareSpecsResponse
+  ) {
+    try {
+      await apiFetch(`/api/system/specs/checklist/${encodeURIComponent(itemId)}`, {
+        method: "PUT",
+        body: JSON.stringify({ verified, notes }),
+      });
+    } catch {
+      setData(prevSnapshot);
+      onToast("Errore salvataggio checklist (modifiche ripristinate)");
+    }
+  }
+
+  function handleVerifiedChange(itemId: string, verified: boolean, notes: string) {
     if (!data) return;
+    const prevSnapshot = data;
     setData({
       ...data,
       checklist: data.checklist.map((item) =>
         item.id === itemId ? { ...item, verified, notes } : item
       ),
     });
-    try {
-      await apiFetch(`/api/system/specs/checklist/${itemId}`, {
-        method: "PUT",
-        body: JSON.stringify({ verified, notes }),
-      });
-    } catch {
-      onToast("Errore salvataggio checklist");
-    }
+    void persistChecklist(itemId, verified, notes, prevSnapshot);
   }
 
-  function copyAudit() {
-    navigator.clipboard?.writeText("sudo bash scripts/check_mi9_hardware.sh");
+  function handleNotesChange(itemId: string, verified: boolean, notes: string) {
+    if (!data) return;
+    const prevSnapshot = data;
+    setData({
+      ...data,
+      checklist: data.checklist.map((item) =>
+        item.id === itemId ? { ...item, verified, notes } : item
+      ),
+    });
+    if (noteTimersRef.current[itemId]) {
+      window.clearTimeout(noteTimersRef.current[itemId]);
+    }
+    noteTimersRef.current[itemId] = window.setTimeout(() => {
+      void persistChecklist(itemId, verified, notes, prevSnapshot);
+    }, 500);
+  }
+
+  async function copyAudit() {
+    const ok = await copyToClipboard("sudo bash scripts/check_mi9_hardware.sh");
+    if (!ok) {
+      onToast("Copia negli appunti non riuscita");
+      return;
+    }
     setCopied(true);
     onToast("Comando SSH copiato");
-    setTimeout(() => setCopied(false), 1500);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  }
+
+  if (loadError && !data) {
+    return (
+      <div className="glass-panel rounded-[22px] p-8 text-center space-y-3 text-xs">
+        <div className="text-rose-300">{loadError}</div>
+        <button type="button" onClick={() => void loadSpecs()} className="px-4 py-1.5 rounded-full glass-pill">
+          Riprova
+        </button>
+      </div>
+    );
   }
 
   if (!data) {
@@ -52,7 +112,7 @@ export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
   return (
     <div className="space-y-5">
       {/* Blueprint Cards */}
-      <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {[
           {
             title: "Compute · Zen 4",
@@ -140,7 +200,7 @@ export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
                   <input
                     type="checkbox"
                     checked={item.verified}
-                    onChange={(e) => saveChecklist(item.id, e.target.checked, item.notes)}
+                    onChange={(e) => handleVerifiedChange(item.id, e.target.checked, item.notes)}
                     className="mt-0.5 accent-sky-400"
                   />
                   <div>
@@ -156,10 +216,11 @@ export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
                 </label>
                 <input
                   type="text"
+                  data-testid={`checklist-note-${item.id}`}
                   value={item.notes}
-                  onChange={(e) => saveChecklist(item.id, item.verified, e.target.value)}
+                  onChange={(e) => handleNotesChange(item.id, item.verified, e.target.value)}
                   placeholder="Valore rilevato (es. DDR5 5600 MT/s, Dual 2.5 GbE...)"
-                  className="w-full px-3 py-1.5 text-xs rounded-xl glass-inner text-zinc-100 focus:outline-none"
+                  className="w-full px-3 py-1.5 text-xs rounded-xl glass-inner text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
                 />
               </div>
             ))}
@@ -187,7 +248,8 @@ export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
           </div>
 
           <button
-            onClick={copyAudit}
+            type="button"
+            onClick={() => void copyAudit()}
             className="inline-flex items-center justify-center gap-2 w-full py-2.5 px-4 rounded-full glass-pill text-xs font-medium"
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}

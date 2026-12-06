@@ -122,6 +122,22 @@
   animation: pulse-ring 2.4s cubic-bezier(0.24, 0, 0.38, 1) infinite;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .beacon-ring {
+    animation: none;
+  }
+  .glass-panel,
+  .glass-panel-interactive:hover {
+    transition: none;
+    transform: none;
+  }
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.18); border-radius: 9999px; }

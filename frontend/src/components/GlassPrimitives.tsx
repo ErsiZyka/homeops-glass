@@ -8,15 +8,23 @@ export function StatusPill({ status }: { status: string }) {
     norm === "success" ||
     norm.startsWith("running");
   const isWarn = norm === "idle";
+  const isNeutral = norm === "not_installed" || norm === "unknown";
+  const isErr = norm === "error" || norm === "failed";
 
-  const color = isOk ? "#34d399" : isWarn ? "#fbbf24" : "#f87171";
+  const color = isOk ? "#34d399" : isWarn ? "#fbbf24" : isNeutral ? "#94a3b8" : "#f87171";
   const label = isOk
     ? norm.includes("healthy")
       ? "Attivo · Healthy"
       : "Attivo"
     : isWarn
       ? "Schedulato"
-      : "Fermo";
+      : norm === "not_installed"
+        ? "Non installato"
+        : norm === "unknown"
+          ? "Sconosciuto"
+          : isErr
+            ? "Errore"
+            : "Fermo";
 
   return (
     <span

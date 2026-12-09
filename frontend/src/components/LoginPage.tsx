@@ -38,11 +38,11 @@ export function LoginPage({ onSuccess }: { onSuccess: (session: AuthSession) => 
               boxShadow: "inset 0 1px 0 rgba(255,255,255,0.35)",
             }}
           >
-            M9
+            HG
           </div>
           <div>
-            <h1 className="text-base font-semibold tracking-tight">MI9 Control</h1>
-            <p className="text-xs text-zinc-400">Ubuntu Server · Ryzen 5 7640HS</p>
+            <h1 className="text-base font-semibold tracking-tight">HomeOps Glass</h1>
+            <p className="text-xs text-zinc-400">Ubuntu Server · Self-Hosted Control Panel</p>
           </div>
         </div>
 

@@ -49,7 +49,7 @@ const NAV_GROUPS: {
     items: [
       { id: "ops", label: "Database & Backup", short: "Backup", icon: Database },
       { id: "security", label: "Sicurezza & Agenti", short: "Sicurezza", icon: ShieldCheck },
-      { id: "hardware", label: "Hardware MI9", short: "MI9", icon: Cpu },
+      { id: "hardware", label: "Hardware", short: "HW", icon: Cpu },
     ],
   },
 ];
@@ -86,9 +86,9 @@ export function Layout({
       <header className="lg:hidden sticky top-2 mx-3 mt-2 z-30 glass-topbar rounded-2xl flex items-center justify-between px-4 py-2.5">
         <div className="flex items-center gap-2.5">
           <div className="w-7 h-7 rounded-full glass-inner flex items-center justify-center font-mono text-xs font-semibold">
-            M9
+            HG
           </div>
-          <span className="font-semibold text-sm tracking-tight">MI9 Control</span>
+          <span className="font-semibold text-sm tracking-tight">HomeOps Glass</span>
         </div>
         <div className="flex items-center gap-1.5">
           <button
@@ -154,7 +154,7 @@ export function Layout({
                   boxShadow: "inset 0 1px 0 rgba(255,255,255,0.32)",
                 }}
               >
-                M9
+                HG
               </div>
               <div>
                 <div className="text-sm font-semibold tracking-tight leading-none">
@@ -271,7 +271,7 @@ export function Layout({
       <div className="flex-1 min-w-0 flex flex-col">
         <div className="lg:sticky lg:top-3.5 z-20 mx-3 sm:mx-4 lg:mx-5 mt-2 lg:mt-3.5 glass-topbar rounded-2xl px-4 lg:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="text-xs font-mono text-zinc-400">mi9</span>
+            <span className="text-xs font-mono text-zinc-400">homeops</span>
             <span className="text-zinc-500">/</span>
             <h1 className="text-sm font-semibold tracking-tight truncate">{currentTitle}</h1>
             <span

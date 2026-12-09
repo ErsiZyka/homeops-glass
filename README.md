@@ -1,49 +1,51 @@
-# MI9 Control — Piattaforma Unificata per Mini PC MI9 (Ubuntu Server)
+# HomeOps Glass — Self-Hosted Control Panel & AI Agent Deploy Hub
 
-Pannello di amministrazione centralizzato in stile **Apple Liquid Glass** progettato per il Mini PC **MI9** (**AMD Ryzen 5 7640HS** 6C/12T, **AMD Radeon 760M**, **16 GB RAM**, **256 GB SSD**, **Ubuntu Server 24/7**).
+Pannello di amministrazione centralizzato in stile **Apple Liquid Glass** per gestire **qualsiasi home server, Mini PC o VPS Linux/Ubuntu 24/7** da un'unica interfaccia sicura, con integrazione nativa per coding agent AI esterni via **MCP**, **CLI** e **API REST**.
+
+> Puoi personalizzare il nome visualizzato del nodo in `.env` tramite `SERVER_NAME` (i prefissi interni di compatibilità CLI/MCP `mi9_*` e `mi9ctl` restano invariati per retrocompatibilità).
 
 ## A cosa serve
 
-**MI9 Control** sostituisce la gestione frammentata tra pannelli diversi (Coolify, terminali SSH multipli, script cron/systemd, monitor risorse, gestori file e backup) con **un'unica piattaforma self-hosted sicura**, pensata per due scenari principali:
+**HomeOps Glass** riunisce in un unico pannello leggero e protetto tutto ciò che normalmente richiede decine di tool separati (Coolify, terminali SSH multipli, monitor di sistema, file manager, gestione systemd, script/bot persistenti e backup):
 
-1. **Amministrazione centralizzata del tuo home server Ubuntu 24/7**: controllo in tempo reale di CPU/RAM/SSD/iGPU Radeon 760M, container Docker, applicazioni/servizi/database Coolify, bot Telegram e script Python persistenti, terminale SSH interattivo multi-tab, file manager confinato, modelli AI locali (Ollama), backup WAL-safe e alert con notifiche Telegram.
-2. **Interfaccia operativa per Coding Agent AI esterni (MCP + CLI + REST API)**: collegando agenti come Codex, OpenCode, PI Code Agent o DeepSeek tramite server MCP (`mcp_server/mi9_mcp_server.py`) e token revocabili con scope granulari, puoi chiedere semplicemente *"Trasferisci questo progetto sul mio server MI9, configuralo e avvialo"*. L'agente ispeziona risorse e porte libere, analizza le dipendenze, carica l'archivio, cifra il `.env`, esegue deploy versionati con healthcheck, rollback automatico e registrazione automatica nella dashboard.
+1. **Controllo unificato dell'intero server**: telemetria live di CPU, RAM, dischi, GPU integrata e rete via WebSocket, container Docker, applicazioni/servizi/database Coolify, terminale SSH interattivo multi-tab, file manager confinato, unità `systemd`, modelli AI locali (Ollama), backup WAL-safe con SHA-256 e alert con notifiche Telegram.
+2. **Interfaccia operativa per Coding Agent AI esterni (MCP + CLI + REST API)**: collegando agenti come Codex, OpenCode, PI Code Agent o DeepSeek tramite il server MCP dedicato (`mcp_server/mi9_mcp_server.py`) e token revocabili con permessi granulari, puoi chiedere semplicemente: *"Trasferisci questo progetto sul mio server, configuralo e avvialo"*. L'agente verifica risorse e porte libere, analizza dipendenze locali, carica l'archivio, cifra le variabili `.env`, esegue deploy versionati con healthcheck, rollback automatico e registra il servizio in dashboard.
 
 ---
 
 ## Funzionalità Principali
-- **Telemetria Hardware Live**: CPU (12 thread + matrice 6C×2T), RAM 16 GB, SSD 256 GB, iGPU Radeon 760M (`/sys/class/drm`), rete e uptime in tempo reale via WebSocket.
-- **Terminale SSH Multi-Tab (`xterm.js` + `asyncssh`)**: sessioni interattive multiple verso l'host Ubuntu e profili SSH cifrati a riposo con `known_hosts` TOFU/strict.
-- **File Manager Confinato**: navigazione, upload, download, editor inline, creazione cartelle ed eliminazione protetta entro root autorizzate (con isolamento da `.env`, chiavi SSH e backup per gli agenti).
-- **Processi & Servizi Systemd**: ispezione processi, invio segnali protetti da conferma Step-Up, controllo unità `systemd` e log `journalctl`.
-- **Integrazione Coolify Completa**: gestione applicazioni, servizi e **database**, deploy forzati, variabili d'ambiente e log.
-- **Docker, Bot Telegram & Script Python**: esecuzione persistente in background (`Popen` + rotazione log 10 MB + limiti memoria + `auto_restart` con backoff e riconciliazione al boot + cron `APScheduler`).
-- **AI Locale (Ollama)**: budget memoria unificata 16 GB, unload modelli dalla RAM e playground prompt.
-- **Database, Backup, Snapshot & Alert**: backup/ripristino PostgreSQL/SQLite/Progetti con checksum SHA-256, snapshot piattaforma, motore alert risorse/crash + notifiche Telegram opzionali.
-- **Sicurezza Multi-Livello**: password admin `scrypt`, cookie `HttpOnly` + protezione CSRF/Origin, revoca JWT su logout, autorizzazione **Step-Up** monouso con password per operazioni distruttive, token agenti revocabili a permessi granulari + ACL per slug e **Audit Log** persistente.
+- **Telemetria Hardware Live**: CPU per thread, RAM, storage, eventuale iGPU AMD via `/sys/class/drm`, traffico di rete e uptime in tempo reale su WebSocket.
+- **Terminale SSH Multi-Tab (`xterm.js` + `asyncssh`)**: sessioni interattive multiple verso host Linux/SSH con profili cifrati a riposo e `known_hosts` TOFU/strict.
+- **File Manager Confinato**: navigazione, upload, download, editor inline, creazione cartelle ed eliminazione protetta entro directory consentite (`ALLOWED_FILE_ROOTS`), con isolamento di `.env`, chiavi SSH e backup dagli agenti.
+- **Processi & Servizi Systemd**: monitoraggio processi `psutil`, segnali protetti da conferma password Step-Up, controllo unità `systemd` e log `journalctl`.
+- **Integrazione Coolify Completa**: gestione applicazioni, servizi e database, deploy, log e variabili d'ambiente.
+- **Docker, Bot & Script Persistenti**: avvio/arresto/log container (isolati con label per gli agenti) ed esecuzione persistente o schedulata (`APScheduler`) di bot Telegram e app Python/Node/React con limiti memoria, rotazione log da 10 MB, auto-restart con backoff e riconciliazione al riavvio.
+- **AI Locale (Ollama)**: monitor memoria disponibile, unload modelli dalla RAM e playground prompt.
+- **Database, Backup, Snapshot & Alert**: backup/ripristino PostgreSQL/SQLite/Progetti con checksum SHA-256, snapshot piattaforma, alert automatici su risorse/crash e notifiche Telegram opzionali.
+- **Sicurezza Multi-Livello**: hashing password `scrypt`, cookie `HttpOnly`, protezione CSRF/Origin, revoca JWT su logout, autorizzazione **Step-Up** monouso per operazioni distruttive, token agenti revocabili a scope granulari con ACL per slug e **Audit Log** persistente.
 
 ---
 
-## 1. Trasferimento da Windows e Installazione Automatizzata su Ubuntu Server
+## 1. Trasferimento da Windows e Installazione su Ubuntu Server
 
-Se prepari il progetto dal tuo PC Windows e vuoi trasferirlo sul Mini PC MI9:
+Se stai sviluppando su Windows e vuoi trasferire la piattaforma sul tuo server Ubuntu:
 ```powershell
-.\scripts\transfer_to_mi9.ps1 -TargetHost <IP_DEL_MI9> -User ubuntu -RunInstall
+.\scripts\transfer_to_mi9.ps1 -TargetHost <IP_DEL_SERVER> -User ubuntu -RunInstall
 ```
 
-Oppure direttamente sul Mini PC MI9 Ubuntu:
+Oppure direttamente sul server Ubuntu / VPS:
 ```bash
-git clone https://github.com/ErsiZyka/mi9-control.git /opt/mi9-control
-cd /opt/mi9-control
+git clone https://github.com/ErsiZyka/homeops-glass.git /opt/homeops-glass
+cd /opt/homeops-glass
 sudo bash scripts/install_ubuntu.sh
 bash scripts/mi9_doctor.sh --strict
 ```
 Lo script di installazione:
 1. Verifica prerequisiti (`docker`, `docker compose`, `python3`, `curl`, `openssl`, `ss`).
-2. Rileva eventuali container **Coolify** e **Docker** esistenti senza toccarli.
-3. Sceglie una porta libera (default `8088`, evitando conflitti con Coolify su `8000`).
+2. Rileva eventuali container **Coolify** e **Docker** esistenti senza comprometterli.
+3. Seleziona una porta libera (default `8088`, evitando conflitti con Coolify su `8000`).
 4. Genera password casuale (`scrypt`), `SECRET_KEY`, `AGENT_API_KEY` e una chiave SSH Ed25519 dedicata (`ssh/` `0700`, `.env` `0600`).
-5. Avvia il container `mi9-dashboard` con persistenza in `./data` e `/srv/projects`.
+5. Avvia il container dashboard con persistenza in `./data` e `/srv/projects`.
 
 ### Aggiornamento e Rollback Piattaforma
 ```bash
@@ -55,7 +57,7 @@ Crea uno snapshot SQLite WAL-safe pre-update, ricostruisce l'immagine ed esegue 
 
 ## 2. Sviluppo / Anteprima Locale su Windows
 
-Su Windows `DEMO_MODE=auto` attiva la modalità Preview senza bisogno di Docker locale:
+Su Windows `DEMO_MODE=auto` attiva la modalità Preview senza richiedere Docker locale:
 ```powershell
 copy .env.example .env
 cd backend
@@ -76,7 +78,7 @@ Credenziali predefinite di sviluppo in `.env.example`: `admin` / `changeme-mi9` 
 2. Crea un **Token Agente revocabile** selezionando gli scope necessari (`server:read`, `files:write`, `env:write`, `projects:deploy`, `projects:rollback`, `logs:read`).
 3. Copia una delle configurazioni pronte in [mcp_configs/](mcp_configs/) (`codex.toml`, `opencode.json`, `pi_code_agent_deepseek.json`, `generic_mcp.json`).
 4. Fornisci all'agente il file [AGENTS.md](AGENTS.md) e chiedi:
-   > *"Trasferisci questo progetto sul mio server MI9, configuralo e avvialo."*
+   > *"Trasferisci questo progetto sul mio server, configuralo e avvialo."*
 
 ---
 
@@ -85,6 +87,6 @@ Credenziali predefinite di sviluppo in `.env.example`: `admin` / `changeme-mi9` 
 - Guida operativa Agenti AI: [AGENTS.md](AGENTS.md)
 - Server MCP: [mcp_server/README.md](mcp_server/README.md)
 - CLI standalone: [cli/mi9ctl.py](cli/mi9ctl.py) (`profile`, `doctor`, `push`, `rollback`)
-- Trasferimento automatico Windows → MI9: [scripts/transfer_to_mi9.ps1](scripts/transfer_to_mi9.ps1)
+- Trasferimento automatico Windows → Ubuntu: [scripts/transfer_to_mi9.ps1](scripts/transfer_to_mi9.ps1)
 - Diagnostica post-installazione: `bash scripts/mi9_doctor.sh`
-- Audit Hardware MI9 su Ubuntu: `sudo bash scripts/check_mi9_hardware.sh`
+- Audit hardware su Linux: `sudo bash scripts/check_mi9_hardware.sh`

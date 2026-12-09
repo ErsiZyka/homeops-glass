@@ -42,7 +42,7 @@ export function CommandPalette({
       { id: "nav-ai", label: "Vai a: AI Locale (Ollama)", hint: "16 GB RAM", run: () => onNavigate("ai") },
       { id: "nav-ops", label: "Vai a: Database & Backup", hint: "Storage", run: () => onNavigate("ops") },
       { id: "nav-security", label: "Vai a: Sicurezza, Token & Audit Log", hint: "Agenti", run: () => onNavigate("security") },
-      { id: "nav-hardware", label: "Vai a: Specifiche Hardware MI9", hint: "Audit", run: () => onNavigate("hardware") },
+      { id: "nav-hardware", label: "Vai a: Specifiche Hardware", hint: "Audit", run: () => onNavigate("hardware") },
     ];
     return [...navs, ...extraActions];
   }, [onNavigate, extraActions]);

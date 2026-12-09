@@ -62,6 +62,8 @@ export function Layout({
   session,
   uptimeSeconds,
   alertCount,
+  cpuModel,
+  ramTotalGb,
   onOpenAlerts,
   onOpenCmd,
   onLogout,
@@ -72,6 +74,8 @@ export function Layout({
   session: AuthSession;
   uptimeSeconds: number;
   alertCount: number;
+  cpuModel?: string;
+  ramTotalGb?: number;
   onOpenAlerts: () => void;
   onOpenCmd: () => void;
   onLogout: () => void;
@@ -221,14 +225,16 @@ export function Layout({
 
         <div className="space-y-2.5 pt-4 border-t border-white/10 mt-4">
           <div className="glass-inner rounded-2xl p-3 space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold tracking-tight">Ryzen 5 7640HS</span>
-              <span className="text-xs px-2 py-0.5 rounded-full font-mono bg-emerald-500/15 text-emerald-300">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold tracking-tight truncate">
+                {cpuModel || "Ubuntu / Linux Host"}
+              </span>
+              <span className="text-xs px-2 py-0.5 rounded-full font-mono bg-emerald-500/15 text-emerald-300 shrink-0">
                 24/7
               </span>
             </div>
             <div className="text-xs text-zinc-400 font-mono tabular-nums">
-              Zen 4 · 6C/12T · 16 GB
+              RAM totale: {ramTotalGb ? `${ramTotalGb.toFixed(0)} GB` : "n/d"}
             </div>
           </div>
 

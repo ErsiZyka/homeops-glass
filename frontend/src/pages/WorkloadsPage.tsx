@@ -171,7 +171,7 @@ export function WorkloadsPage({
                     <StatusPill status={w.status} />
                   </div>
                   <p className="text-xs text-zinc-400 leading-relaxed">
-                    {w.description || "Servizio gestito su MI9"}
+                    {w.description || "Servizio gestito dal server"}
                   </p>
                   <div className="flex flex-wrap gap-1.5 text-[11px] font-mono">
                     {w.auto_restart && (

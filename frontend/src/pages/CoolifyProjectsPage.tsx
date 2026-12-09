@@ -46,6 +46,12 @@ export function CoolifyProjectsPage({
     name: string;
     envs: { key: string; value: string }[];
   } | null>(null);
+  const [projEnvModal, setProjEnvModal] = useState<{
+    slug: string;
+    name: string;
+    envs: { key: string; value: string }[];
+  } | null>(null);
+  const [savingProjEnv, setSavingProjEnv] = useState(false);
   const [revealedEnvs, setRevealedEnvs] = useState<Record<string, boolean>>({});
   const [newEnvKey, setNewEnvKey] = useState("");
   const [newEnvVal, setNewEnvVal] = useState("");
@@ -154,6 +160,64 @@ export function CoolifyProjectsPage({
       onToast("Variabile salvata su Coolify");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Errore salvataggio env");
+    }
+  }
+
+  async function openProjectEnv(p: ManagedProject) {
+    try {
+      const data = await apiFetch<{ slug: string; env: { key: string; value: string }[] }>(
+        `/api/projects/${encodeURIComponent(p.slug)}/env`
+      );
+      setRevealedEnvs({});
+      setNewEnvKey("");
+      setNewEnvVal("");
+      setProjEnvModal({ slug: p.slug, name: p.name, envs: data.env });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore lettura .env progetto");
+    }
+  }
+
+  async function saveProjectEnvEntry(e: React.FormEvent) {
+    e.preventDefault();
+    if (!projEnvModal || !newEnvKey.trim() || savingProjEnv) return;
+    setSavingProjEnv(true);
+    try {
+      const merged: Record<string, string> = {};
+      for (const item of projEnvModal.envs) merged[item.key] = item.value;
+      merged[newEnvKey.trim()] = newEnvVal;
+      await apiFetch(`/api/projects/${encodeURIComponent(projEnvModal.slug)}/env`, {
+        method: "PUT",
+        body: JSON.stringify({ env: merged }),
+      });
+      const updated = Object.entries(merged).map(([key, value]) => ({ key, value }));
+      setProjEnvModal({ ...projEnvModal, envs: updated });
+      setNewEnvKey("");
+      setNewEnvVal("");
+      onToast(`.env cifrato aggiornato per '${projEnvModal.slug}'`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore salvataggio .env progetto");
+    } finally {
+      setSavingProjEnv(false);
+    }
+  }
+
+  async function removeProjectEnvKey(keyToRemove: string) {
+    if (!projEnvModal || savingProjEnv) return;
+    setSavingProjEnv(true);
+    try {
+      const next = projEnvModal.envs.filter((item) => item.key !== keyToRemove);
+      const map: Record<string, string> = {};
+      for (const item of next) map[item.key] = item.value;
+      await apiFetch(`/api/projects/${encodeURIComponent(projEnvModal.slug)}/env`, {
+        method: "PUT",
+        body: JSON.stringify({ env: map }),
+      });
+      setProjEnvModal({ ...projEnvModal, envs: next });
+      onToast(`Variabile '${keyToRemove}' rimossa`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore rimozione variabile");
+    } finally {
+      setSavingProjEnv(false);
     }
   }
 
@@ -480,7 +544,7 @@ export function CoolifyProjectsPage({
                       <StatusPill status={p.status} />
                     </div>
                     <p className="text-xs text-zinc-400 leading-relaxed">
-                      {p.description || "Progetto registrato su MI9"}
+                      {p.description || "Progetto gestito su HomeOps Glass"}
                     </p>
                     <div className="p-2.5 rounded-xl glass-inner font-mono text-xs text-zinc-300 truncate">
                       {p.path}
@@ -498,6 +562,15 @@ export function CoolifyProjectsPage({
                       >
                         <Terminal className="w-3 h-3" />
                         <span>Log</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void openProjectEnv(p)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-pill"
+                        title="Gestisci .env cifrato"
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                        <span>.env</span>
                       </button>
                       {p.previous_version && (
                         <button
@@ -664,6 +737,91 @@ export function CoolifyProjectsPage({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {projEnvModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Variabili .env ${projEnvModal.name}`}
+        >
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setProjEnvModal(null)} />
+          <div className="relative z-10 w-full max-w-lg rounded-[26px] glass-modal p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Variabili .env Cifrate · {projEnvModal.name}</h3>
+              <button
+                type="button"
+                aria-label="Chiudi env progetto"
+                onClick={() => setProjEnvModal(null)}
+                className="p-1.5 rounded-full glass-pill"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="max-h-56 overflow-y-auto space-y-2 text-xs">
+              {projEnvModal.envs.length === 0 ? (
+                <div className="p-4 rounded-xl glass-inner text-zinc-400">
+                  Nessuna variabile .env salvata per questo progetto.
+                </div>
+              ) : (
+                projEnvModal.envs.map((ev) => {
+                  const shown = Boolean(revealedEnvs[ev.key]);
+                  return (
+                    <div key={ev.key} className="p-2.5 rounded-xl glass-inner flex items-center justify-between gap-2 font-mono">
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span className="text-sky-300 shrink-0">{ev.key}</span>
+                        <span className="text-zinc-300 truncate">{shown ? ev.value : "••••••••"}</span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setRevealedEnvs((prev) => ({ ...prev, [ev.key]: !shown }))}
+                          className="p-1.5 rounded-full glass-pill text-zinc-400"
+                          title={shown ? "Nascondi" : "Mostra valore"}
+                        >
+                          {shown ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingProjEnv}
+                          onClick={() => void removeProjectEnvKey(ev.key)}
+                          className="p-1.5 rounded-full glass-pill text-zinc-400 hover:text-rose-300"
+                          title="Rimuovi chiave"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+            <form onSubmit={saveProjectEnvEntry} className="flex flex-wrap gap-2 text-xs">
+              <input
+                required
+                placeholder="CHIAVE"
+                value={newEnvKey}
+                onChange={(e) => setNewEnvKey(e.target.value)}
+                className="flex-1 min-w-[120px] px-3 py-2 rounded-xl glass-inner font-mono text-zinc-100 focus:outline-none"
+              />
+              <input
+                required
+                placeholder="VALORE"
+                value={newEnvVal}
+                onChange={(e) => setNewEnvVal(e.target.value)}
+                className="flex-1 min-w-[120px] px-3 py-2 rounded-xl glass-inner font-mono text-zinc-100 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={savingProjEnv}
+                className="px-4 py-2 rounded-full glass-cta font-medium disabled:opacity-50"
+              >
+                Salva
+              </button>
+            </form>
           </div>
         </div>
       )}

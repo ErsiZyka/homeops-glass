@@ -1,11 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Cpu, Monitor, MemoryStick, Shield, Terminal, Copy, Check } from "lucide-react";
+import { Cpu, Activity, Terminal, Copy, Check, RefreshCw } from "lucide-react";
 import { apiFetch, copyToClipboard } from "../lib/api";
 import { GlassOrbIcon } from "../components/GlassPrimitives";
 import type { HardwareSpecsResponse } from "../types";
 
+interface DoctorCheck {
+  name: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+}
+
+interface DoctorResponse {
+  overall: string;
+  mode: string;
+  platform: string;
+  timestamp: string;
+  checks: DoctorCheck[];
+}
+
 export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
   const [data, setData] = useState<HardwareSpecsResponse | null>(null);
+  const [doctor, setDoctor] = useState<DoctorResponse | null>(null);
+  const [doctorLoading, setDoctorLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [copied, setCopied] = useState(false);
 
@@ -15,12 +31,29 @@ export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
   const loadSpecs = useCallback(async () => {
     setLoadError("");
     try {
-      const res = await apiFetch<HardwareSpecsResponse>("/api/system/specs");
-      setData(res);
+      const [specsRes, docRes] = await Promise.all([
+        apiFetch<HardwareSpecsResponse>("/api/system/specs"),
+        apiFetch<DoctorResponse>("/api/agent/doctor").catch(() => null),
+      ]);
+      setData(specsRes);
+      if (docRes) setDoctor(docRes);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : "Errore caricamento specifiche MI9");
+      setLoadError(err instanceof Error ? err.message : "Errore caricamento specifiche hardware");
     }
   }, []);
+
+  const refreshDoctor = useCallback(async () => {
+    setDoctorLoading(true);
+    try {
+      const res = await apiFetch<DoctorResponse>("/api/agent/doctor");
+      setDoctor(res);
+      onToast("Diagnostica sistema aggiornata");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore esecuzione diagnostica");
+    } finally {
+      setDoctorLoading(false);
+    }
+  }, [onToast]);
 
   useEffect(() => {
     void loadSpecs();
@@ -102,74 +135,34 @@ export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
   if (!data) {
     return (
       <div className="glass-panel rounded-[22px] p-8 text-center text-xs text-zinc-400">
-        Caricamento specifiche MI9...
+        Caricamento specifiche hardware...
       </div>
     );
   }
 
   const doneCount = data.checklist.filter((x) => x.verified).length;
+  const specMid = Math.ceil(data.specs.length / 2);
+  const specColumns = [data.specs.slice(0, specMid), data.specs.slice(specMid)];
 
   return (
     <div className="space-y-5">
-      {/* Blueprint Cards */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        {[
-          {
-            title: "Compute · Zen 4",
-            accent: "#38bdf8",
-            icon: <Cpu className="w-4 h-4" />,
-            rows: [
-              ["Modello", "MI9"],
-              ["CPU", "Ryzen 5 7640HS (4 nm)"],
-              ["Core / Thread", "6C / 12T"],
-              ["Clock", "4,3 – 5,0 GHz"],
-              ["Cache", "6 MB L2 · 16 MB L3"],
-              ["TDP", "35–54 W"],
-            ],
-          },
-          {
-            title: "Grafica · RDNA 3",
-            accent: "#c084fc",
-            icon: <Monitor className="w-4 h-4" />,
-            rows: [
-              ["iGPU", "AMD Radeon 760M"],
-              ["Architettura", "RDNA 3"],
-              ["Compute Unit", "8 CU"],
-              ["Frequenza", "2,6 GHz"],
-            ],
-          },
-          {
-            title: "Memoria & Disco",
-            accent: "#818cf8",
-            icon: <MemoryStick className="w-4 h-4" />,
-            rows: [
-              ["RAM", "16 GB"],
-              ["SSD", "256 GB"],
-              ["OS previsto", "Ubuntu Server"],
-            ],
-          },
-          {
-            title: "Utilizzo 24/7",
-            accent: "#34d399",
-            icon: <Shield className="w-4 h-4" />,
-            rows: [
-              ["Infra", "Docker & Coolify"],
-              ["Bot & Script", "Telegram + Python"],
-              ["Web & DB", "Siti, API, Backup"],
-              ["AI", "Modelli locali Ollama"],
-            ],
-          },
-        ].map((card) => (
-          <div key={card.title} className="glass-panel rounded-[22px] p-4 space-y-3">
+      {/* Dynamic Server Hardware Profile */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {specColumns.map((rows, colIdx) => (
+          <div key={colIdx} className="glass-panel rounded-[22px] p-5 space-y-3">
             <div className="flex items-center gap-2.5">
-              <GlassOrbIcon accent={card.accent}>{card.icon}</GlassOrbIcon>
-              <h3 className="text-xs font-semibold tracking-tight">{card.title}</h3>
+              <GlassOrbIcon accent={colIdx === 0 ? "#38bdf8" : "#c084fc"}>
+                <Cpu className="w-4 h-4" />
+              </GlassOrbIcon>
+              <h2 className="text-sm font-semibold tracking-tight">
+                {colIdx === 0 ? "Specifiche Sistema Rilevate" : "Risorse & Piattaforma"}
+              </h2>
             </div>
             <div className="divide-y divide-white/10 text-xs">
-              {card.rows.map(([k, v]) => (
-                <div key={k} className="py-1.5 flex items-center justify-between gap-2">
-                  <span className="text-zinc-400">{k}</span>
-                  <span className="font-mono text-right">{v}</span>
+              {rows.map((r) => (
+                <div key={r.component} className="py-2 flex items-center justify-between gap-3">
+                  <span className="text-zinc-400">{r.component}</span>
+                  <span className="font-mono text-right text-zinc-100">{r.spec}</span>
                 </div>
               ))}
             </div>
@@ -177,15 +170,66 @@ export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
         ))}
       </section>
 
+      {/* Live System Doctor Panel */}
+      {doctor && (
+        <section className="glass-panel rounded-[22px] p-5 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <GlassOrbIcon accent="#34d399">
+                <Activity className="w-4 h-4" />
+              </GlassOrbIcon>
+              <div>
+                <h2 className="text-sm font-semibold tracking-tight">
+                  Diagnostica Sistema Live
+                </h2>
+                <p className="text-xs text-zinc-400 font-mono">
+                  {doctor.platform} · {doctor.mode} · stato {doctor.overall}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={doctorLoading}
+              onClick={() => void refreshDoctor()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full glass-pill text-xs disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${doctorLoading ? "animate-spin" : ""}`} />
+              <span>Riesegui Check</span>
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+            {doctor.checks.map((chk) => (
+              <div key={chk.name} className="p-3 rounded-2xl glass-inner space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-medium truncate">{chk.name}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-mono uppercase ${
+                      chk.status === "pass"
+                        ? "bg-emerald-500/15 text-emerald-300"
+                        : chk.status === "warn"
+                          ? "bg-amber-500/15 text-amber-300"
+                          : "bg-rose-500/15 text-rose-300"
+                    }`}
+                  >
+                    {chk.status}
+                  </span>
+                </div>
+                <div className="text-zinc-400 text-[11px] leading-relaxed">{chk.detail}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2 glass-panel rounded-[22px] p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-sm font-semibold tracking-tight">
-                Checklist "Ancora da verificare"
+                Checklist Verifica Hardware
               </h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Annota i valori reali rilevati su Ubuntu Server (salvati automaticamente).
+                Annota i valori reali rilevati sul server Linux (salvati automaticamente).
               </p>
             </div>
             <span className="text-xs font-mono px-3 py-1 rounded-full glass-inner">
@@ -239,7 +283,7 @@ export function HardwarePage({ onToast }: { onToast: (msg: string) => void }) {
               </div>
             </div>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Esegui questo comando via SSH o dal Terminale Web sul Mini PC MI9 per ispezionare RAM,
+              Esegui questo comando via SSH o dal Terminale Web sul server Ubuntu per ispezionare RAM,
               Ethernet, Wi-Fi e slot M.2.
             </p>
             <div className="p-3 rounded-2xl glass-inner font-mono text-xs break-all text-zinc-200">

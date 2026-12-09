@@ -421,6 +421,43 @@ export function App() {
     [loadInitialData, showToast]
   );
 
+  async function handleCreateBackup(payload: {
+    name: string;
+    database_type: "sqlite" | "postgresql" | "files";
+    strategy: "sqlite_platform" | "postgres_docker" | "tar_dir";
+    target: string;
+    schedule_cron: string;
+    retention_days: number;
+  }) {
+    try {
+      await apiFetch("/api/ops/backups", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      showToast(`Job backup '${payload.name}' creato`);
+      const res = await apiFetch<OpsOverview>("/api/ops/overview");
+      setOps(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Errore creazione backup");
+      throw err;
+    }
+  }
+
+  async function handleDeleteBackup(jobId: string, stepUpToken?: string) {
+    try {
+      await apiFetch(`/api/ops/backups/${encodeURIComponent(jobId)}`, {
+        method: "DELETE",
+        stepUpToken,
+      });
+      showToast("Job di backup eliminato");
+      const res = await apiFetch<OpsOverview>("/api/ops/overview");
+      setOps(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Errore eliminazione backup");
+      throw err;
+    }
+  }
+
   async function handleAddLink(payload: {
     name: string;
     url: string;
@@ -533,6 +570,8 @@ export function App() {
           session={session}
           uptimeSeconds={snapshot?.uptime_seconds || 0}
           alertCount={alerts.length}
+          cpuModel={snapshot?.cpu.model}
+          ramTotalGb={snapshot?.memory.total_gb}
           onOpenAlerts={() => setAlertsOpen(true)}
           onOpenCmd={() => setCmdOpen(true)}
           onLogout={handleLogout}
@@ -598,6 +637,8 @@ export function App() {
               ops={ops}
               onRunBackup={handleRunBackup}
               onRestoreBackup={handleRestoreBackup}
+              onCreateBackup={handleCreateBackup}
+              onDeleteBackup={handleDeleteBackup}
               onAddLink={handleAddLink}
               onDeleteLink={handleDeleteLink}
               onToast={showToast}

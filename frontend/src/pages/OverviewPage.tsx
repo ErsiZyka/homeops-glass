@@ -64,7 +64,7 @@ export function OverviewPage({
   if (!snapshot) {
     return (
       <div className="glass-panel rounded-[22px] p-8 text-center text-xs text-zinc-400">
-        Caricamento telemetria MI9 in corso...
+        Caricamento telemetria di sistema in corso...
       </div>
     );
   }
@@ -107,7 +107,7 @@ export function OverviewPage({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-semibold tracking-tight">
-                MI9 Mini PC · {snapshot.server_name}
+                {snapshot.server_name}
               </span>
               <span className="text-xs px-2.5 py-0.5 rounded-full font-mono bg-emerald-500/15 text-emerald-300">
                 Operativo 24/7
@@ -236,9 +236,9 @@ export function OverviewPage({
               <GlassOrbIcon accent="#c084fc">
                 <Monitor className="w-4 h-4" />
               </GlassOrbIcon>
-              <span>Radeon 760M</span>
+              <span>{snapshot.igpu.model}</span>
             </div>
-            <span className="text-xs font-mono px-2.5 py-0.5 rounded-full glass-inner">8 CU</span>
+            <span className="text-xs font-mono px-2.5 py-0.5 rounded-full glass-inner">GPU</span>
           </div>
           <div>
             <div className="text-2xl font-semibold font-mono tabular-nums tracking-tight">
@@ -291,7 +291,7 @@ export function OverviewPage({
                 }`}
               >
                 <span className="w-2 h-2 rounded-full bg-purple-400" />
-                760M
+                GPU
               </button>
             </div>
           </div>
@@ -356,7 +356,7 @@ export function OverviewPage({
                   <Area
                     type="monotone"
                     dataKey="igpu"
-                    name="760M %"
+                    name="GPU %"
                     stroke="#c084fc"
                     strokeWidth={1.8}
                     strokeDasharray="4 4"

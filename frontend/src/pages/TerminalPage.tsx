@@ -195,6 +195,7 @@ export function TerminalPage({
   const [pSecret, setPSecret] = useState("");
   const [pPassphrase, setPPassphrase] = useState("");
   const [pKnownHosts, setPKnownHosts] = useState<"tofu" | "strict">("tofu");
+  const [testingSsh, setTestingSsh] = useState(false);
 
   const quickCmdRef = useRef<((cmd: string) => void) | null>(null);
 
@@ -304,6 +305,22 @@ export function TerminalPage({
     await loadProfiles("");
   }
 
+  async function testSelectedSsh() {
+    if (!selectedProfile || testingSsh) return;
+    setTestingSsh(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; output: string }>(
+        `/api/ssh/profiles/${encodeURIComponent(selectedProfile)}/test`,
+        { method: "POST" }
+      );
+      onToast(`SSH OK: ${res.output}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Test SSH fallito");
+    } finally {
+      setTestingSsh(false);
+    }
+  }
+
   const activeConnected = Boolean(statusMap[activeId]);
   const selectedObj = profiles.find((p) => p.id === selectedProfile);
 
@@ -346,6 +363,16 @@ export function TerminalPage({
           >
             <span>+ Profilo SSH</span>
           </button>
+          {selectedObj && (
+            <button
+              type="button"
+              disabled={testingSsh}
+              onClick={() => void testSelectedSsh()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill disabled:opacity-50"
+            >
+              <span>{testingSsh ? "Test SSH..." : "Testa SSH"}</span>
+            </button>
+          )}
           {selectedObj && selectedObj.source !== "env" && (
             <button
               type="button"
@@ -492,7 +519,7 @@ export function TerminalPage({
             <div className="space-y-3 text-xs">
               <input
                 required
-                placeholder="Nome profilo (es. MI9 Ubuntu LAN)"
+                placeholder="Nome profilo (es. Ubuntu Server LAN)"
                 value={pName}
                 onChange={(e) => setPName(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"

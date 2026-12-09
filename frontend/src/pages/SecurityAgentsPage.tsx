@@ -103,7 +103,7 @@ export function SecurityAgentsPage({ onToast }: { onToast: (msg: string) => void
     await loadAll();
   }
 
-  const origin = typeof window !== "undefined" ? window.location.origin : "http://IP-MI9:8088";
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://IP-SERVER:8088";
   const tokenPreview = revealedToken || "SOSTITUISCI_CON_TOKEN_GENERATO";
 
   const mcpSnippets: Record<typeof mcpTab, string> = {

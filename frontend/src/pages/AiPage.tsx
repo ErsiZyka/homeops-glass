@@ -9,7 +9,7 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
   const [loadError, setLoadError] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
   const [prompt, setPrompt] = useState(
-    "Analizza il margine RAM disponibile su MI9 con i servizi 24/7 attivi."
+    "Analizza il margine RAM disponibile sul server con i servizi 24/7 attivi."
   );
   const [testing, setTesting] = useState(false);
   const [output, setOutput] = useState<{
@@ -143,7 +143,7 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
         <div className="flex-1 min-w-0 space-y-3">
           <div>
             <h2 className="text-sm font-semibold tracking-tight">
-              Budget Memoria Unificata {budget.total_gb.toFixed(0)} GB (CPU + Radeon 760M)
+              Budget Memoria Sistema {budget.total_gb.toFixed(0)} GB (RAM & VRAM condivisa)
             </h2>
             <p className="text-xs text-zinc-400 mt-1">{budget.recommendation}</p>
           </div>
@@ -299,7 +299,7 @@ export function AiPage({ onToast }: { onToast: (msg: string) => void }) {
             </div>
             <div className="leading-relaxed text-zinc-200">
               {output?.response ||
-                "Invia un prompt per testare latenza e caricamento del modello nella memoria condivisa del MI9."}
+                "Invia un prompt per testare latenza e caricamento del modello nella memoria del server."}
             </div>
           </div>
         </div>

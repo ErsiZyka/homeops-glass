@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   Folder,
   FileText,
+  FilePlus2,
   Upload,
   Download,
   FolderPlus,
@@ -28,6 +29,8 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
   const [editor, setEditor] = useState<{ path: string; name: string; content: string } | null>(null);
   const [mkdirName, setMkdirName] = useState("");
   const [mkdirOpen, setMkdirOpen] = useState(false);
+  const [newFileName, setNewFileName] = useState("");
+  const [newFileOpen, setNewFileOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -61,6 +64,7 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
       if (e.key === "Escape") {
         setEditor(null);
         setMkdirOpen(false);
+        setNewFileOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -136,6 +140,30 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
     }
   }
 
+  async function handleNewFile(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanName = newFileName.trim();
+    if (!cleanName || cleanName.includes("/") || cleanName.includes("\\")) {
+      onToast("Inserisci un nome file valido");
+      return;
+    }
+    const sep = currentPath.includes("\\") ? "\\" : "/";
+    const full = `${currentPath}${currentPath.endsWith(sep) ? "" : sep}${cleanName}`;
+    try {
+      await apiFetch("/api/files/write", {
+        method: "PUT",
+        body: JSON.stringify({ path: full, content: "" }),
+      });
+      setNewFileOpen(false);
+      setNewFileName("");
+      await loadDir(currentPath);
+      setEditor({ path: full, name: cleanName, content: "" });
+      onToast(`File '${cleanName}' creato`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Errore creazione file");
+    }
+  }
+
   async function handleConfirmDelete(stepUpToken?: string) {
     if (!deleteTarget) return;
     await apiFetch(`/api/files/delete?path=${encodeURIComponent(deleteTarget.path)}`, {
@@ -187,7 +215,16 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
           <span className="font-mono text-zinc-400 truncate max-w-full sm:max-w-md">{currentPath}</span>
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            data-testid="newfile-open-btn"
+            onClick={() => setNewFileOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full glass-pill"
+          >
+            <FilePlus2 className="w-3.5 h-3.5" />
+            <span>Nuovo File</span>
+          </button>
           <button
             type="button"
             data-testid="mkdir-open-btn"
@@ -349,6 +386,37 @@ export function FileManagerPage({ onToast }: { onToast: (msg: string) => void })
               </button>
               <button type="submit" className="px-4 py-2 rounded-full glass-cta font-medium">
                 Crea
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* New File Modal */}
+      {newFileOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Nuovo File"
+        >
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-md" onClick={() => setNewFileOpen(false)} />
+          <form onSubmit={handleNewFile} className="relative z-10 w-full max-w-sm rounded-[24px] glass-modal p-6 space-y-4">
+            <h3 className="text-sm font-semibold">Nuovo File</h3>
+            <input
+              required
+              autoFocus
+              placeholder="es. config.yaml, note.txt"
+              value={newFileName}
+              onChange={(e) => setNewFileName(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-2xl glass-inner text-xs font-mono text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+            />
+            <div className="flex justify-end gap-2 text-xs">
+              <button type="button" onClick={() => setNewFileOpen(false)} className="px-3.5 py-2 rounded-full glass-pill">
+                Annulla
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-full glass-cta font-medium">
+                Crea & Modifica
               </button>
             </div>
           </form>

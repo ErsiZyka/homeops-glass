@@ -60,7 +60,7 @@ export function AlertsDrawer({
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
           {alerts.length === 0 ? (
             <div className="p-6 rounded-2xl glass-inner text-center text-xs text-zinc-400">
-              Nessun alert attivo. Tutti i servizi e le risorse MI9 sono nella norma.
+              Nessun alert attivo. Tutti i servizi e le risorse del server sono nella norma.
             </div>
           ) : (
             alerts.map((a) => (

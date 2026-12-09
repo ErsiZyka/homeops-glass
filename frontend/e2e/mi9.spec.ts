@@ -132,11 +132,18 @@ test.describe("MI9 Control E2E", () => {
     await page.getByRole("button", { name: "Chiudi centro notifiche" }).click();
     await expect(page.getByTestId("alerts-drawer")).not.toBeVisible();
 
-    // 3. File Manager CRUD + Step-Up error & success
+    // 3. File Manager CRUD + Step-Up error & success (both upload and inline Nuovo File)
     await page.getByTestId("mkdir-open-btn").click();
     await page.getByPlaceholder("nome-cartella").fill("e2e-folder");
     await page.getByRole("button", { name: "Crea", exact: true }).click();
     await expect(page.getByTestId("file-row-e2e-folder")).toBeVisible();
+
+    await page.getByTestId("newfile-open-btn").click();
+    await page.getByPlaceholder("es. config.yaml, note.txt").fill("inline-e2e.txt");
+    await page.getByRole("button", { name: "Crea & Modifica" }).click();
+    await expect(page.getByRole("dialog", { name: /Modifica inline-e2e\.txt/i })).toBeVisible();
+    await page.getByRole("button", { name: "Chiudi editor" }).click();
+    await expect(page.getByTestId("file-row-inline-e2e.txt")).toBeVisible();
 
     await page.locator('input[type="file"]').setInputFiles({
       name: "pw-demo.txt",

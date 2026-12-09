@@ -439,3 +439,49 @@ def add_quick_link(payload: dict[str, Any]) -> dict[str, Any]:
 
 def delete_quick_link(link_id: str) -> bool:
     return store.delete_quick_link(link_id)
+
+
+def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
+    import uuid
+    from apscheduler.triggers.cron import CronTrigger
+    from app.services import orchestrator
+
+    cron_expr = (payload.get("schedule_cron") or "").strip()
+    if cron_expr:
+        try:
+            CronTrigger.from_crontab(cron_expr)
+        except ValueError as exc:
+            raise ValueError(f"Espressione cron non valida: {cron_expr}") from exc
+
+    job_id = f"bkp-{uuid.uuid4().hex[:8]}"
+    strategy = payload.get("strategy", "sqlite_platform")
+    db_type = payload.get("database_type", "sqlite")
+    retention = max(1, min(365, int(payload.get("retention_days") or 14)))
+    with db.connect() as conn:
+        conn.execute(
+            """INSERT INTO backups (id, name, database_type, strategy, target, schedule, schedule_cron, last_status, retention_days)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', ?)""",
+            (
+                job_id,
+                payload["name"].strip(),
+                db_type,
+                strategy,
+                (payload.get("target") or "").strip(),
+                (payload.get("schedule") or ("Schedulato" if cron_expr else "Manuale")).strip(),
+                cron_expr,
+                retention,
+            ),
+        )
+    orchestrator.sync_scheduler_jobs()
+    return next(b for b in store.list_backups() if b["id"] == job_id)
+
+
+def delete_backup_job(job_id: str) -> bool:
+    from app.services import orchestrator
+
+    with db.connect() as conn:
+        cur = conn.execute("DELETE FROM backups WHERE id = ?", (job_id,))
+        deleted = cur.rowcount > 0
+    if deleted:
+        orchestrator.sync_scheduler_jobs()
+    return deleted

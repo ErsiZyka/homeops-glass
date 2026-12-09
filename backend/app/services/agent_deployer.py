@@ -370,6 +370,14 @@ def set_project_env(slug: str, env_vars: dict[str, str]) -> dict[str, Any]:
     return {"slug": clean_slug, "keys_count": len(env_vars), "env_file": str(env_file)}
 
 
+def get_project_env_vars(slug: str) -> dict[str, str]:
+    clean_slug = validate_slug(slug)
+    if store.get_project_by_slug(clean_slug) is None:
+        raise KeyError(f"Progetto non trovato: {clean_slug}")
+    _, decoded = _get_project_env_encrypted(clean_slug)
+    return decoded
+
+
 def _get_project_env_encrypted(slug: str) -> tuple[str, dict[str, str]]:
     clean_slug = validate_slug(slug)
     proj_root = _project_root_dir(clean_slug)

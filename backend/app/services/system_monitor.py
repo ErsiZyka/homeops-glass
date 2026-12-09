@@ -276,9 +276,9 @@ def _live_snapshot() -> dict[str, Any]:
             "warning": ssd_percent >= 75.0,
         },
         "igpu": {
-            "model": "AMD Radeon 760M",
-            "arch": "RDNA 3 · 8 CU",
-            "max_ghz": 2.6,
+            "model": "GPU Integrata" if (igpu["vram_total_mb"] or igpu["load_percent"] or Path("/dev/dri/renderD128").exists()) else "GPU N/D",
+            "arch": platform.machine() or "x86_64",
+            "max_ghz": 0.0,
             "load_percent": igpu["load_percent"],
             "vram_used_mb": igpu["vram_used_mb"],
             "vram_total_mb": igpu["vram_total_mb"],
@@ -378,8 +378,24 @@ def get_telemetry_history() -> list[dict[str, Any]]:
 
 
 def get_hardware_specs() -> dict[str, Any]:
+    if is_demo_mode():
+        specs = MI9_SPEC_ROWS
+    else:
+        snap = get_system_snapshot()
+        specs = [
+            {"component": "Hostname", "spec": platform.node() or snap["server_name"]},
+            {"component": "Nome Nodo", "spec": snap["server_name"]},
+            {"component": "Sistema Operativo", "spec": snap["os"]},
+            {"component": "Kernel", "spec": snap["kernel"]},
+            {"component": "Processore", "spec": snap["cpu"]["model"]},
+            {"component": "Core / Thread", "spec": f"{snap['cpu']['cores']} core / {snap['cpu']['threads']} thread"},
+            {"component": "Frequenza CPU", "spec": f"{snap['cpu']['freq_ghz']} GHz" if snap["cpu"]["freq_ghz"] else "N/D"},
+            {"component": "RAM Totale", "spec": f"{snap['memory']['total_gb']} GB"},
+            {"component": "Storage (/)", "spec": f"{snap['storage']['used_gb']} / {snap['storage']['total_gb']} GB ({snap['storage']['free_gb']} GB liberi)"},
+            {"component": "GPU", "spec": snap["igpu"]["model"]},
+        ]
     return {
-        "specs": MI9_SPEC_ROWS,
+        "specs": specs,
         "intended_uses": [
             "Home server operativo 24/7",
             "Bot Telegram",

@@ -21,6 +21,7 @@ from app.config import get_settings  # noqa: E402
 from app.db import db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.security import login_rate_limiter  # noqa: E402
+from app.services import system_monitor  # noqa: E402
 
 
 @pytest.fixture()
@@ -135,6 +136,11 @@ def test_ssh_profiles_and_processes_guard(client: TestClient) -> None:
     assert any(p["id"] == pid for p in listed)
     assert "secret" not in str(listed)
 
+    ssh_test = client.post(f"/api/ssh/profiles/{pid}/test")
+    assert ssh_test.status_code == 200
+    assert ssh_test.json()["ok"] is True
+    assert client.post("/api/ssh/profiles/does-not-exist/test").status_code == 404
+
     assert client.delete(
         f"/api/ssh/profiles/{pid}",
         headers=step_up_headers(client, "ssh_profile_delete", pid),
@@ -156,3 +162,95 @@ def test_ssh_profiles_and_processes_guard(client: TestClient) -> None:
     assert len(svcs["services"]) >= 1
     svc_logs = client.get("/api/services/systemd/docker.service/logs").json()
     assert len(svc_logs["lines"]) >= 1
+
+
+def test_backup_job_crud_project_env_editor_and_live_specs(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Invalid cron rejected 400
+    bad_bkp = client.post(
+        "/api/ops/backups",
+        json={
+            "name": "Bad Cron Backup",
+            "database_type": "sqlite",
+            "strategy": "sqlite_platform",
+            "schedule_cron": "not a cron",
+        },
+    )
+    assert bad_bkp.status_code == 400
+
+    # 2. Valid backup creation + step-up deletion guard
+    ok_bkp = client.post(
+        "/api/ops/backups",
+        json={
+            "name": "Nightly SQLite Backup",
+            "database_type": "sqlite",
+            "strategy": "sqlite_platform",
+            "schedule_cron": "0 3 * * *",
+            "retention_days": 7,
+        },
+    )
+    assert ok_bkp.status_code == 200
+    job_id = ok_bkp.json()["backup"]["id"]
+
+    # Delete without step-up rejected 403
+    assert client.delete(f"/api/ops/backups/{job_id}").status_code == 403
+    del_ok = client.delete(
+        f"/api/ops/backups/{job_id}",
+        headers=step_up_headers(client, "backup_delete", job_id),
+    )
+    assert del_ok.status_code == 200
+    assert del_ok.json()["deleted"] is True
+
+    # 3. Admin project .env viewer & editor (strictly admin cookie, not agent keys)
+    reg = client.post(
+        "/api/agent/register",
+        headers={"X-MI9-Key": "changeme-agent-key"},
+        json={
+            "name": "Env Editor App",
+            "slug": "env-editor-app",
+            "type": "api",
+            "runtime": "script",
+        },
+    )
+    assert reg.status_code == 200
+
+    put_env = client.put(
+        "/api/projects/env-editor-app/env",
+        json={"env": {"API_SECRET": "top-secret-xyz", "PORT": "9090"}},
+    )
+    assert put_env.status_code == 200
+    assert put_env.json()["keys_count"] == 2
+
+    get_env = client.get("/api/projects/env-editor-app/env")
+    assert get_env.status_code == 200
+    items = {item["key"]: item["value"] for item in get_env.json()["env"]}
+    assert items == {"API_SECRET": "top-secret-xyz", "PORT": "9090"}
+    assert client.get("/api/projects/unknown-slug/env").status_code == 404
+
+    # Agent key cannot read decrypted admin .env endpoint without session cookie
+    saved_csrf = client.headers.pop("X-MI9-CSRF", None)
+    saved_cookies = dict(client.cookies)
+    client.cookies.clear()
+    agent_denied = client.get(
+        "/api/projects/env-editor-app/env",
+        headers={"X-MI9-Key": "changeme-agent-key"},
+    )
+    assert agent_denied.status_code == 401
+    for k, v in saved_cookies.items():
+        client.cookies.set(k, v)
+    if saved_csrf:
+        client.headers["X-MI9-CSRF"] = saved_csrf
+
+    # 4. Dynamic hardware specs when DEMO_MODE=false reflect real host instead of hardcoded MI9
+    monkeypatch.setenv("DEMO_MODE", "false")
+    get_settings.cache_clear()
+    try:
+        live_specs = system_monitor.get_hardware_specs()
+        comp_names = {row["component"]: row["spec"] for row in live_specs["specs"]}
+        assert "Hostname" in comp_names
+        assert "RAM Totale" in comp_names
+        assert "Modello" not in comp_names  # Only in demo MI9_SPEC_ROWS
+    finally:
+        monkeypatch.setenv("DEMO_MODE", "true")
+        get_settings.cache_clear()

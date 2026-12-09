@@ -76,6 +76,28 @@ def remove_profile(
     return {"deleted": True}
 
 
+@router.post("/api/ssh/profiles/{profile_id}/test")
+async def test_ssh_profile(
+    profile_id: str,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    from app.services.system_monitor import is_demo_mode
+
+    profiles = ssh_service.list_ssh_profiles()
+    if not any(p["id"] == profile_id for p in profiles):
+        raise HTTPException(status_code=404, detail="Profilo SSH non trovato")
+    if is_demo_mode():
+        return {"ok": True, "mode": "demo", "output": "Linux homeops-server (Preview SSH OK)"}
+    try:
+        rc, out, err = await ssh_service.exec_ssh_command("uname -srm", profile_id=profile_id, timeout=8.0)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Test SSH fallito: {exc}") from exc
+    if rc != 0:
+        raise HTTPException(status_code=502, detail=err.strip() or f"SSH exit code {rc}")
+    db.record_audit(user, "admin", "ssh_profile_test", profile_id, "ok")
+    return {"ok": True, "mode": "live", "output": out.strip()}
+
+
 @router.websocket("/ws/terminal")
 async def terminal_ws(websocket: WebSocket) -> None:
     user = verify_ws_auth(websocket, get_settings(), expected_scope="terminal")

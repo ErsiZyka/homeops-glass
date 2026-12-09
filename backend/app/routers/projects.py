@@ -7,7 +7,8 @@ from pydantic import BaseModel, Field
 
 from app.auth import enforce_agent_slug_access, get_current_user, require_step_up, verify_agent_scope
 from app.db import db
-from app.services import agent_registry
+from app.services import agent_deployer, agent_registry
+from app.store import store
 
 router = APIRouter(tags=["projects"])
 
@@ -78,6 +79,49 @@ def delete_project(
         raise HTTPException(status_code=404, detail="Progetto non trovato")
     db.record_audit(user, "admin", "project_delete", project_id, "ok", request.client.host if request.client else "")
     return {"deleted": True}
+
+
+class UpdateProjectEnvRequest(BaseModel):
+    env: dict[str, str] = {}
+
+
+@router.get("/api/projects/{slug}/env")
+def get_project_env(
+    slug: str,
+    _: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        env_map = agent_deployer.get_project_env_vars(slug)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"slug": slug, "env": [{"key": k, "value": v} for k, v in env_map.items()]}
+
+
+@router.put("/api/projects/{slug}/env")
+def update_project_env(
+    slug: str,
+    payload: UpdateProjectEnvRequest,
+    request: Request,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    if store.get_project_by_slug(slug) is None:
+        raise HTTPException(status_code=404, detail=f"Progetto non trovato: {slug}")
+    try:
+        res = agent_deployer.set_project_env(slug, payload.env)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.record_audit(
+        user,
+        "admin",
+        "project_env_update",
+        slug,
+        "ok",
+        request.client.host if request.client else "",
+        {"keys_count": res["keys_count"]},
+    )
+    return res
 
 
 @router.get("/api/agent/kit")

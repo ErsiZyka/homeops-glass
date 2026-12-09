@@ -1,6 +1,6 @@
 """Databases, backups, step-up restore, and Quick Links routes."""
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -23,9 +23,48 @@ class RestoreBackupRequest(BaseModel):
     artifact_path: str | None = None
 
 
+class CreateBackupJobRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    database_type: Literal["sqlite", "postgresql", "files"] = "sqlite"
+    strategy: Literal["sqlite_platform", "postgres_docker", "tar_dir"] = "sqlite_platform"
+    target: str = ""
+    schedule: str = "Manuale"
+    schedule_cron: str = ""
+    retention_days: int = Field(default=14, ge=1, le=365)
+
+
 @router.get("/overview")
 def ops_overview(_: str = Depends(get_current_user)) -> dict[str, Any]:
     return backups_db.get_ops_overview()
+
+
+@router.post("/backups")
+def create_backup_job(
+    payload: CreateBackupJobRequest,
+    request: Request,
+    user: str = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        job = backups_db.create_backup_job(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.record_audit(user, "admin", "backup_create", job["id"], "ok", request.client.host if request.client else "")
+    return {"backup": job}
+
+
+@router.delete(
+    "/backups/{job_id}",
+    dependencies=[Depends(require_step_up("backup_delete", lambda r: r.path_params.get("job_id", "*")))],
+)
+def delete_backup_job(
+    job_id: str,
+    request: Request,
+    user: str = Depends(get_current_user),
+) -> dict[str, bool]:
+    if not backups_db.delete_backup_job(job_id):
+        raise HTTPException(status_code=404, detail="Job di backup non trovato")
+    db.record_audit(user, "admin", "backup_delete", job_id, "ok", request.client.host if request.client else "")
+    return {"deleted": True}
 
 
 @router.post("/backups/{job_id}/run")

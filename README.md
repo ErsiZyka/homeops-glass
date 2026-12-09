@@ -14,15 +14,20 @@ Pannello di amministrazione centralizzato in stile **Apple Liquid Glass** per ge
 ---
 
 ## Funzionalità Principali
-- **Telemetria Hardware Live**: CPU per thread, RAM, storage, eventuale iGPU AMD via `/sys/class/drm`, traffico di rete e uptime in tempo reale su WebSocket.
-- **Terminale SSH Multi-Tab (`xterm.js` + `asyncssh`)**: sessioni interattive multiple verso host Linux/SSH con profili cifrati a riposo e `known_hosts` TOFU/strict.
-- **File Manager Confinato**: navigazione, upload, download, editor inline, creazione cartelle ed eliminazione protetta entro directory consentite (`ALLOWED_FILE_ROOTS`), con isolamento di `.env`, chiavi SSH e backup dagli agenti.
+- **Telemetria Hardware Live & Diagnostica**: CPU per thread, RAM, storage, GPU integrata (`/sys/class/drm`), traffico di rete, uptime via WebSocket, rilevamento dinamico delle specifiche dell'host reale e pannello **Diagnostica Sistema Live** (`/api/agent/doctor`).
+- **Terminale SSH Multi-Tab (`xterm.js` + `asyncssh`)**: sessioni interattive multiple verso host Linux/SSH con profili cifrati a riposo, `known_hosts` TOFU/strict e pulsante **Testa SSH** con 1 click.
+- **File Manager Confinato**: navigazione, creazione inline (**Nuovo File**), upload, download, editor inline, creazione cartelle ed eliminazione protetta entro directory consentite (`ALLOWED_FILE_ROOTS`), con isolamento di `.env`, chiavi SSH e backup dagli agenti.
 - **Processi & Servizi Systemd**: monitoraggio processi `psutil`, segnali protetti da conferma password Step-Up, controllo unità `systemd` e log `journalctl`.
-- **Integrazione Coolify Completa**: gestione applicazioni, servizi e database, deploy, log e variabili d'ambiente.
+- **Integrazione Coolify & Editor `.env` Progetti**: gestione applicazioni, servizi e database Coolify, deploy, log, variabili d'ambiente Coolify ed editor `.env` cifrato direttamente sulle card dei progetti gestiti.
 - **Docker, Bot & Script Persistenti**: avvio/arresto/log container (isolati con label per gli agenti) ed esecuzione persistente o schedulata (`APScheduler`) di bot Telegram e app Python/Node/React con limiti memoria, rotazione log da 10 MB, auto-restart con backoff e riconciliazione al riavvio.
 - **AI Locale (Ollama)**: monitor memoria disponibile, unload modelli dalla RAM e playground prompt.
-- **Database, Backup, Snapshot & Alert**: backup/ripristino PostgreSQL/SQLite/Progetti con checksum SHA-256, snapshot piattaforma, alert automatici su risorse/crash e notifiche Telegram opzionali.
+- **Database, Backup CRUD, Snapshot & Alert**: creazione/eliminazione/esecuzione/ripristino backup PostgreSQL, SQLite e progetti con cron `APScheduler` e checksum SHA-256, snapshot piattaforma, alert automatici su risorse/crash e notifiche Telegram opzionali.
 - **Sicurezza Multi-Livello**: hashing password `scrypt`, cookie `HttpOnly`, protezione CSRF/Origin, revoca JWT su logout, autorizzazione **Step-Up** monouso per operazioni distruttive, token agenti revocabili a scope granulari con ACL per slug e **Audit Log** persistente.
+
+## Come funziona in pratica
+1. **Avvii sul server Ubuntu**: lanci `install_ubuntu.sh` una sola volta; lo script rileva eventuali Docker/Coolify già attivi senza toccarli, genera segreti unici e avvia il pannello su una porta libera (es. `8088`).
+2. **Gestisci tutto dal browser**: accedi con le credenziali generate, controlli CPU/RAM/SSD, apri terminali SSH multipli, modifichi file, controlli container Docker, app Coolify, bot/script e pianifichi backup.
+3. **Colleghi i tuoi Coding Agent AI**: generi un **Token Agente** in *Sicurezza & Agenti* con i soli permessi necessari e incolli la config MCP pronta. Quando chiedi all'agente *"Trasferisci questo progetto sul mio server e avvialo"*, l'agente ispeziona risorse e porte libere, carica i file, cifra `.env`, avvia il servizio con healthcheck/rollback automatico e lo rende subito visibile nella dashboard.
 
 ---
 

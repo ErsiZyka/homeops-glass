@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import sqlite3
 import sys
 import tarfile
@@ -350,3 +351,119 @@ def test_docs_csp_allows_swagger_while_api_stays_strict(rev_env) -> None:
     docs_csp = docs_resp.headers.get("content-security-policy", "")
     assert "https://cdn.jsdelivr.net" in docs_csp
     assert "'unsafe-inline'" in docs_csp
+
+
+@pytest.mark.anyio
+async def test_deploy_captures_final_write_during_stop_when_current_data_is_real_dir(
+    rev_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, proj_dir, _ = rev_env
+    v1_tar = _make_tar_gz({"app.py": b"import time\ntime.sleep(5)\n"})
+    agent_deployer.upload_project_bundle("final-write", "v1.tar.gz", v1_tar, version="v1")
+    await agent_deployer.deploy_project(
+        "final-write",
+        {"name": "Final Write", "runtime": "script", "type": "python_script", "version": "v1", "entrypoint": "app.py"},
+    )
+    try:
+        current_dir = proj_dir / "final-write" / "current"
+        persistent_data = proj_dir / "final-write" / "data"
+        cur_data = current_dir / "data"
+        if cur_data.is_symlink():
+            cur_data.unlink()
+        elif cur_data.exists():
+            shutil.rmtree(cur_data)
+        cur_data.mkdir(parents=True, exist_ok=True)
+        (cur_data / "state.txt").write_text("before-stop", encoding="utf-8")
+        persistent_data.mkdir(parents=True, exist_ok=True)
+        (persistent_data / "state.txt").write_text("before-stop", encoding="utf-8")
+
+        real_stop = orchestrator.stop_background_script
+
+        def stop_with_shutdown_flush(wid: str) -> bool:
+            if wid == "wl-final-write":
+                (cur_data / "state.txt").write_text("final-shutdown-write", encoding="utf-8")
+            return real_stop(wid)
+
+        monkeypatch.setattr(orchestrator, "stop_background_script", stop_with_shutdown_flush)
+
+        v2_tar = _make_tar_gz(
+            {
+                "app.py": b"import time\ntime.sleep(5)\n",
+                "data/state.txt": b"v2-default",
+            }
+        )
+        agent_deployer.upload_project_bundle("final-write", "v2.tar.gz", v2_tar, version="v2")
+        await agent_deployer.deploy_project(
+            "final-write",
+            {"name": "Final Write", "runtime": "script", "type": "python_script", "version": "v2", "entrypoint": "app.py"},
+        )
+
+        assert (persistent_data / "state.txt").read_text(encoding="utf-8") == "final-shutdown-write"
+        assert (current_dir / "data" / "state.txt").read_text(encoding="utf-8") == "final-shutdown-write"
+    finally:
+        orchestrator.stop_background_script("wl-final-write")
+
+
+@pytest.mark.anyio
+async def test_failed_swap_preserves_current_data_and_restarts_previous_workload(
+    rev_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, proj_dir, _ = rev_env
+    v1_tar = _make_tar_gz(
+        {
+            "app.py": b"import time\n# ACTIVE_V1\ntime.sleep(5)\n",
+            "data/state.txt": b"keep-me",
+        }
+    )
+    agent_deployer.upload_project_bundle("swap-rec", "v1.tar.gz", v1_tar, version="v1")
+    await agent_deployer.deploy_project(
+        "swap-rec",
+        {"name": "Swap Rec", "runtime": "script", "type": "python_script", "version": "v1", "entrypoint": "app.py"},
+    )
+    try:
+        proj_root = proj_dir / "swap-rec"
+        current_dir = proj_root / "current"
+        cur_data = current_dir / "data"
+        assert cur_data.exists()
+        assert (cur_data / "state.txt").read_text(encoding="utf-8") == "keep-me"
+        was_symlink = cur_data.is_symlink()
+        assert orchestrator.is_workload_alive("wl-swap-rec")[0] is True
+
+        v2_tar = _make_tar_gz({"app.py": b"import time\n# V2_NEW\ntime.sleep(5)\n"})
+        agent_deployer.upload_project_bundle("swap-rec", "v2.tar.gz", v2_tar, version="v2")
+
+        orig_rename = Path.rename
+        orig_unlink = Path.unlink
+        unlinked_paths: list[Path] = []
+
+        def tracked_unlink(self: Path, missing_ok: bool = False) -> None:
+            unlinked_paths.append(self)
+            orig_unlink(self, missing_ok=missing_ok)
+
+        def fail_staging_rename(self: Path, target: Path) -> Path:
+            if self.name.startswith(".current_staging_") and target.name == "current":
+                raise OSError("simulated swap failure")
+            return orig_rename(self, target)
+
+        monkeypatch.setattr(Path, "unlink", tracked_unlink)
+        monkeypatch.setattr(Path, "rename", fail_staging_rename)
+
+        with pytest.raises(OSError, match="simulated swap failure"):
+            await agent_deployer.deploy_project(
+                "swap-rec",
+                {"name": "Swap Rec", "runtime": "script", "type": "python_script", "version": "v2", "entrypoint": "app.py"},
+            )
+
+        assert "ACTIVE_V1" in (current_dir / "app.py").read_text(encoding="utf-8")
+        assert cur_data.exists()
+        assert cur_data.is_symlink() == was_symlink
+        assert (cur_data / "state.txt").read_text(encoding="utf-8") == "keep-me"
+        assert cur_data.resolve() not in [p.resolve() for p in unlinked_paths if p == cur_data]
+        assert cur_data not in unlinked_paths
+        assert orchestrator.is_workload_alive("wl-swap-rec")[0] is True
+        assert not any(
+            d.name.startswith(".current_staging_") or d.name.startswith(".current_old_")
+            for d in proj_root.iterdir()
+        )
+    finally:
+        orchestrator.stop_background_script("wl-swap-rec")

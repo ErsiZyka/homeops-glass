@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -49,6 +50,7 @@ _PORT_MAP_RE = re.compile(r"^(?:127\.0\.0\.1:)?(\d{2,5})(?::(\d{2,5}))?(?:/(?:tc
 _CONTAINER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,62}$")
 
 _SLUG_LOCKS: dict[str, asyncio.Lock] = {}
+logger = logging.getLogger(__name__)
 
 
 def _get_slug_lock(slug: str) -> asyncio.Lock:
@@ -754,14 +756,38 @@ async def _deploy_project_locked(
 
     # All pre-deploy validations passed — stage release outside current/ before stopping active workload
     if release_dir.exists():
+        with db.connect() as conn:
+            prev_wl_row = conn.execute(
+                "SELECT target, runtime, status, desired_state, resource_limits_json FROM workloads WHERE id = ?",
+                (wl_id,),
+            ).fetchone()
+        was_running_script = orchestrator.is_workload_alive(wl_id)[0]
+
         staged_current = (proj_root / f".current_staging_{uuid.uuid4().hex[:8]}").resolve()
         old_current_backup: Path | None = None
+        should_restore_script = False
         try:
             shutil.copytree(release_dir, staged_current)
-            # Merge any non-symlink runtime writes from current/data into persistent_data
+            root_env = proj_root / ".env"
+            if root_env.exists():
+                shutil.copy2(root_env, staged_current / ".env")
+
+            # Stop active script BEFORE migrating current/data so final shutdown writes are preserved
+            stopped_old = await asyncio.to_thread(orchestrator.stop_background_script, wl_id)
+            should_restore_script = bool(
+                prev_wl_row
+                and prev_wl_row["runtime"] == "script"
+                and (was_running_script or (stopped_old and prev_wl_row["status"] == "running"))
+            )
+
             if current_dir.exists():
                 cur_data = current_dir / "data"
                 if cur_data.is_dir() and not cur_data.is_symlink():
+                    if persistent_data.is_dir():
+                        _check_merge_conflicts(persistent_data, cur_data)
+                    staged_data_pre = staged_current / "data"
+                    if staged_data_pre.is_dir() and not staged_data_pre.is_symlink():
+                        _check_merge_conflicts(cur_data, staged_data_pre)
                     persistent_data.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(cur_data, persistent_data, dirs_exist_ok=True)
 
@@ -787,24 +813,42 @@ async def _deploy_project_locked(
                 except OSError:
                     shutil.copytree(persistent_data, staged_data, dirs_exist_ok=True)
 
-            root_env = proj_root / ".env"
-            if root_env.exists():
-                shutil.copy2(root_env, staged_current / ".env")
-
-            await asyncio.to_thread(orchestrator.stop_background_script, wl_id)
             if current_dir.exists():
-                cur_data_old = current_dir / "data"
-                if cur_data_old.is_symlink():
-                    cur_data_old.unlink()
                 old_current_backup = (proj_root / f".current_old_{uuid.uuid4().hex[:8]}").resolve()
                 current_dir.rename(old_current_backup)
             staged_current.rename(current_dir)
             if old_current_backup is not None and old_current_backup.exists():
+                old_data_link = old_current_backup / "data"
+                if old_data_link.is_symlink():
+                    old_data_link.unlink()
                 shutil.rmtree(old_current_backup, ignore_errors=True)
         except Exception:
+            staged_data_cleanup = staged_current / "data"
+            if staged_data_cleanup.is_symlink():
+                staged_data_cleanup.unlink()
             shutil.rmtree(staged_current, ignore_errors=True)
             if old_current_backup is not None and old_current_backup.exists() and not current_dir.exists():
                 old_current_backup.rename(current_dir)
+            if should_restore_script and prev_wl_row:
+                try:
+                    prev_limits = json.loads(prev_wl_row["resource_limits_json"] or "{}")
+                    prev_argv, prev_cwd = orchestrator._build_restart_args(wl_id, prev_wl_row["target"])
+                    prev_env_overrides: dict[str, str] | None = None
+                    if existing and existing.get("ports"):
+                        prev_ports = _parse_port_numbers(existing["ports"])
+                        if prev_ports and "PORT" not in orchestrator._load_workload_env(wl_id):
+                            prev_env_overrides = {"PORT": str(prev_ports[0])}
+                    await asyncio.to_thread(
+                        orchestrator.start_background_script,
+                        wl_id,
+                        prev_wl_row["target"],
+                        env_overrides=prev_env_overrides,
+                        resource_limits=prev_limits,
+                        argv=prev_argv,
+                        cwd=prev_cwd,
+                    )
+                except Exception as restore_exc:
+                    logger.warning("Ripristino workload fallito per %s dopo rollback staging: %s", clean_slug, restore_exc)
             raise
     elif not current_dir.exists():
         current_dir.mkdir(parents=True, exist_ok=True)

@@ -407,11 +407,20 @@ export function App() {
   const handleRestoreBackup = useCallback(
     async (jobId: string, stepUpToken?: string) => {
       try {
-        await apiFetch(`/api/ops/backups/${jobId}/restore`, {
+        const res = await apiFetch<{
+          ok: boolean;
+          restored?: boolean;
+          requires_manual_restore?: boolean;
+          message?: string;
+        }>(`/api/ops/backups/${jobId}/restore`, {
           method: "POST",
           stepUpToken,
         });
-        showToast("Backup ripristinato");
+        if (res.requires_manual_restore || res.restored === false) {
+          showToast(res.message || "Archivio verificato: richiede ripristino manuale PostgreSQL");
+        } else {
+          showToast("Backup ripristinato");
+        }
         await loadInitialData();
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Errore ripristino");

@@ -171,7 +171,18 @@ def protected_openapi(_: None = Depends(_require_auth_if_live)) -> JSONResponse:
 
 @app.get("/api/docs", include_in_schema=False)
 def protected_docs(_: None = Depends(_require_auth_if_live)) -> HTMLResponse:
-    return get_swagger_ui_html(openapi_url="/api/openapi.json", title="MI9 Control API")
+    resp = get_swagger_ui_html(openapi_url="/api/openapi.json", title="HomeOps Glass API")
+    # Swagger UI loads assets from jsDelivr and initializes via an inline <script>
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "img-src 'self' data: https://fastapi.tiangolo.com; "
+        "font-src 'self' data:; "
+        "connect-src 'self'; "
+        "object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+    )
+    return resp
 
 
 app.include_router(auth.router)

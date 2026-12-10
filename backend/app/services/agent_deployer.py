@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -245,7 +246,7 @@ def _prune_old_releases(proj_root: Path, keep_versions: set[str], max_keep: int 
     if not releases_dir.is_dir():
         return
     dirs = sorted(
-        [d for d in releases_dir.iterdir() if d.is_dir()],
+        [d for d in releases_dir.iterdir() if d.is_dir() and not d.name.startswith(".")],
         key=lambda d: d.stat().st_mtime,
         reverse=True,
     )
@@ -275,34 +276,47 @@ def upload_project_bundle(
     if not release_dir.is_relative_to(releases_root) or release_dir == releases_root:
         raise PermissionError("Percorso release non consentito")
 
-    if release_dir.exists():
-        shutil.rmtree(release_dir)
-    release_dir.mkdir(parents=True, exist_ok=True)
-
+    # Stage extraction & unwrap into an isolated temp sibling before replacing any existing release
+    staging_dir = (releases_root / f".staging_{ver}_{uuid.uuid4().hex[:8]}").resolve()
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    old_release_backup: Path | None = None
     tmp_archive: Path | None = None
     try:
-        if isinstance(archive_path_or_bytes, Path):
-            arc_path = archive_path_or_bytes
-        else:
-            tf = tempfile.NamedTemporaryFile(delete=False, prefix="mi9_mem_")
-            tf.write(archive_path_or_bytes)
-            tf.close()
-            tmp_archive = Path(tf.name)
-            arc_path = tmp_archive
-        safe_extract_archive(arc_path, filename, release_dir)
-    finally:
-        if tmp_archive is not None:
-            tmp_archive.unlink(missing_ok=True)
+        try:
+            if isinstance(archive_path_or_bytes, Path):
+                arc_path = archive_path_or_bytes
+            else:
+                tf = tempfile.NamedTemporaryFile(delete=False, prefix="mi9_mem_")
+                tf.write(archive_path_or_bytes)
+                tf.close()
+                tmp_archive = Path(tf.name)
+                arc_path = tmp_archive
+            safe_extract_archive(arc_path, filename, staging_dir)
+        finally:
+            if tmp_archive is not None:
+                tmp_archive.unlink(missing_ok=True)
 
-    # Safe unwrap when archive placed everything inside one top-level folder
-    children = list(release_dir.iterdir())
-    if len(children) == 1 and children[0].is_dir():
-        inner = children[0]
-        staged = release_dir / f"__mi9_unwrap_{int(time.time() * 1000)}"
-        inner.rename(staged)
-        for item in list(staged.iterdir()):
-            shutil.move(str(item), str(release_dir / item.name))
-        staged.rmdir()
+        # Safe unwrap when archive placed everything inside one top-level folder
+        children = list(staging_dir.iterdir())
+        if len(children) == 1 and children[0].is_dir():
+            inner = children[0]
+            unwrapped = staging_dir / f"__mi9_unwrap_{int(time.time() * 1000)}"
+            inner.rename(unwrapped)
+            for item in list(unwrapped.iterdir()):
+                shutil.move(str(item), str(staging_dir / item.name))
+            unwrapped.rmdir()
+
+        if release_dir.exists():
+            old_release_backup = (releases_root / f".old_{ver}_{uuid.uuid4().hex[:8]}").resolve()
+            release_dir.rename(old_release_backup)
+        staging_dir.rename(release_dir)
+        if old_release_backup is not None and old_release_backup.exists():
+            shutil.rmtree(old_release_backup, ignore_errors=True)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        if old_release_backup is not None and old_release_backup.exists() and not release_dir.exists():
+            old_release_backup.rename(release_dir)
+        raise
 
     existing = store.get_project_by_slug(clean_slug)
     keep = {ver}
@@ -619,7 +633,7 @@ async def _deploy_project_locked(
     releases_dir = (proj_root / "releases").resolve()
     raw_version = (payload.get("version") or "").strip()
     if not raw_version and releases_dir.exists():
-        available = sorted([d.name for d in releases_dir.iterdir() if d.is_dir()], reverse=True)
+        available = sorted([d.name for d in releases_dir.iterdir() if d.is_dir() and not d.name.startswith(".")], reverse=True)
         raw_version = available[0] if available else "v1"
     version = validate_version(raw_version or "v1")
     if prev_version_for_rollback == version:
@@ -631,30 +645,10 @@ async def _deploy_project_locked(
         raise PermissionError("Versione release non valida")
 
     current_dir = (proj_root / "current").resolve()
-    if release_dir.exists():
-        await asyncio.to_thread(orchestrator.stop_background_script, wl_id)
-        # Preserve persistent compose data volumes inside current/data if present
-        preserved_data = None
-        if (current_dir / "data").is_dir():
-            preserved_data = proj_root / ".mi9_data_tmp"
-            if preserved_data.exists():
-                shutil.rmtree(preserved_data, ignore_errors=True)
-            shutil.move(str(current_dir / "data"), str(preserved_data))
-        if current_dir.exists():
-            shutil.rmtree(current_dir)
-        shutil.copytree(release_dir, current_dir)
-        if preserved_data and preserved_data.exists():
-            if not (current_dir / "data").exists():
-                shutil.move(str(preserved_data), str(current_dir / "data"))
-            else:
-                shutil.rmtree(preserved_data, ignore_errors=True)
-        root_env = proj_root / ".env"
-        if root_env.exists():
-            shutil.copy2(root_env, current_dir / ".env")
-    elif not current_dir.exists():
-        current_dir.mkdir(parents=True, exist_ok=True)
+    candidate_dir = release_dir if release_dir.exists() else current_dir
 
-    analysis = analyze_project_dir(current_dir)
+    # Validate inputs, entrypoint, URLs, ports, and Docker manifest BEFORE stopping active workload or replacing current/
+    analysis = analyze_project_dir(candidate_dir)
     proj_type = payload.get("type") or analysis["detected_type"]
     runtime = payload.get("runtime") or analysis["recommended_runtime"]
     if runtime not in {"docker", "coolify", "script"}:
@@ -675,8 +669,8 @@ async def _deploy_project_locked(
 
     entrypoint = (payload.get("entrypoint") or analysis["entrypoint"] or "").strip()
     if entrypoint:
-        ep_resolved = (current_dir / entrypoint).resolve()
-        if not ep_resolved.is_relative_to(current_dir) or (current_dir / entrypoint).is_symlink():
+        ep_resolved = (candidate_dir / entrypoint).resolve()
+        if not ep_resolved.is_relative_to(candidate_dir) or (candidate_dir / entrypoint).is_symlink():
             raise PermissionError(f"Entrypoint fuori dal progetto o symlink: {entrypoint}")
 
     start_command = (payload.get("start_command") or "").strip()
@@ -698,6 +692,60 @@ async def _deploy_project_locked(
     coolify_uuid = (payload.get("coolify_uuid") or "").strip()
     if runtime == "coolify" and not coolify_uuid:
         raise ValueError("Runtime 'coolify' richiede 'coolify_uuid'")
+
+    if runtime == "docker":
+        cand_compose = (
+            candidate_dir / "docker-compose.yml"
+            if (candidate_dir / "docker-compose.yml").is_file()
+            else (candidate_dir / "compose.yml" if (candidate_dir / "compose.yml").is_file() else None)
+        )
+        if not cand_compose and not (candidate_dir / "Dockerfile").is_file():
+            raise RuntimeError("Runtime Docker selezionato ma mancano Dockerfile e docker-compose.yml")
+        if cand_compose is not None:
+            _validate_compose_file(cand_compose, proj_root)
+
+    # All pre-deploy validations passed — now safely stop previous workload and swap release into current/
+    persistent_data = (proj_root / "data").resolve()
+    if release_dir.exists():
+        await asyncio.to_thread(orchestrator.stop_background_script, wl_id)
+        if current_dir.exists():
+            cur_data = current_dir / "data"
+            if cur_data.is_symlink():
+                cur_data.unlink()
+            elif cur_data.is_dir():
+                persistent_data.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(cur_data, persistent_data, dirs_exist_ok=True)
+            shutil.rmtree(current_dir)
+        shutil.copytree(release_dir, current_dir)
+
+        rel_data = current_dir / "data"
+        if persistent_data.exists() or rel_data.is_dir():
+            persistent_data.mkdir(parents=True, exist_ok=True)
+            if rel_data.is_symlink():
+                rel_data.unlink()
+            elif rel_data.is_dir():
+                # Seed only missing files from release data/ without overwriting existing persistent state
+                for item in rel_data.rglob("*"):
+                    if item.is_symlink():
+                        continue
+                    rel_sub = item.relative_to(rel_data)
+                    dst_item = persistent_data / rel_sub
+                    if item.is_dir():
+                        dst_item.mkdir(parents=True, exist_ok=True)
+                    elif item.is_file() and not dst_item.exists():
+                        dst_item.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(item, dst_item)
+                shutil.rmtree(rel_data)
+            try:
+                rel_data.symlink_to(persistent_data, target_is_directory=True)
+            except OSError:
+                shutil.copytree(persistent_data, rel_data, dirs_exist_ok=True)
+
+        root_env = proj_root / ".env"
+        if root_env.exists():
+            shutil.copy2(root_env, current_dir / ".env")
+    elif not current_dir.exists():
+        current_dir.mkdir(parents=True, exist_ok=True)
 
     record = agent_registry.register_project(
         {
@@ -738,7 +786,7 @@ async def _deploy_project_locked(
                 if compose_file is not None:
                     _validate_compose_file(compose_file, proj_root)
                     rc, _, err = await _run_cmd(
-                        ["docker", "compose", "up", "-d", "--build"],
+                        ["docker", "compose", "-p", f"mi9-{clean_slug}", "up", "-d", "--build"],
                         cwd=current_dir,
                         timeout=240,
                     )

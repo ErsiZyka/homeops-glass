@@ -37,8 +37,11 @@ print(f"  [OK] Snapshot salvato in {sys.argv[2]}")
 PY
 fi
 
-# Mantieni solo gli ultimi 10 snapshot pre_update_*
-ls -1t "$REPO_DIR/data/backups"/pre_update_*.db 2>/dev/null | tail -n +11 | xargs -r rm -f
+# Mantieni solo gli ultimi 10 snapshot pre_update_* (tollerando cartella vuota sotto set -euo pipefail)
+mapfile -t PRE_SNAPS < <(find "$REPO_DIR/data/backups" -maxdepth 1 -type f -name 'pre_update_*.db' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk '{print $2}')
+if [ "${#PRE_SNAPS[@]}" -gt 10 ]; then
+  rm -f -- "${PRE_SNAPS[@]:10}"
+fi
 
 echo ">>> 2. Salvataggio immagine e commit correnti per eventuale rollback..."
 PREV_COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"

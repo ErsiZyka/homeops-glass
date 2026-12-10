@@ -315,20 +315,31 @@ def run_backup(job_id: str) -> dict[str, Any]:
                 client = docker.from_env(timeout=5)
                 try:
                     container = client.containers.get(job.get("target") or "postgres-main")
-                    exec_res = container.exec_run(
-                        ["pg_dumpall", "-U", "postgres"], stream=True, demux=True
+                    exec_created = client.api.exec_create(
+                        container.id, ["pg_dumpall", "-U", "postgres"], stderr=True
                     )
+                    exec_id = exec_created["Id"]
+                    stream = client.api.exec_start(exec_id, stream=True, demux=True)
                     dest = bdir / f"postgres_{stamp}.sql.gz"
                     bytes_written = 0
+                    stderr_chunks: list[bytes] = []
                     with gzip.open(dest, "wb") as gz:
-                        for stdout_chunk, _ in exec_res.output:
+                        for stdout_chunk, stderr_chunk in stream:
                             if stdout_chunk:
                                 gz.write(stdout_chunk)
                                 bytes_written += len(stdout_chunk)
-                    if bytes_written == 0:
+                            if stderr_chunk and sum(len(c) for c in stderr_chunks) < 2048:
+                                stderr_chunks.append(stderr_chunk)
+                    inspect = client.api.exec_inspect(exec_id)
+                    exit_code = inspect.get("ExitCode")
+                    if exit_code != 0 or bytes_written == 0:
                         dest.unlink(missing_ok=True)
                         status = "failed"
-                        message = "pg_dumpall ha prodotto un output vuoto"
+                        err_text = redact_secrets(b"".join(stderr_chunks).decode("utf-8", errors="replace").strip())
+                        message = (
+                            f"pg_dumpall fallito (exit={exit_code})"
+                            + (f": {err_text[:240]}" if err_text else " o output vuoto")
+                        )
                     else:
                         artifact_path = str(dest)
                         sha256 = _sha256_file(dest)
@@ -368,7 +379,7 @@ def restore_backup(job_id: str, artifact_path: str | None = None) -> dict[str, A
         with_artifact = [h for h in job.get("history", []) if h.get("artifact_path")]
         if not with_artifact:
             if is_demo_mode():
-                return {"ok": True, "mode": "demo", "message": f"Ripristino simulato per {job['name']}"}
+                return {"ok": True, "mode": "demo", "restored": True, "message": f"Ripristino simulato per {job['name']}"}
             raise FileNotFoundError("Nessun file di backup disponibile per il ripristino")
         chosen = with_artifact[0]["artifact_path"]
 
@@ -406,7 +417,7 @@ def restore_backup(job_id: str, artifact_path: str | None = None) -> dict[str, A
                 src.backup(dst)
         finally:
             src.close()
-        return {"ok": True, "mode": "live", "restored_from": target_file.name, "safety_copy": safety.name}
+        return {"ok": True, "mode": "live", "restored": True, "restored_from": target_file.name, "safety_copy": safety.name}
 
     if strategy == "tar_dir":
         proj_dir = get_settings().resolved_projects_dir.resolve()
@@ -418,9 +429,15 @@ def restore_backup(job_id: str, artifact_path: str | None = None) -> dict[str, A
             dest_parent,
             required_prefix=f"{proj_dir.name}/",
         )
-        return {"ok": True, "mode": "live", "restored_from": target_file.name}
+        return {"ok": True, "mode": "live", "restored": True, "restored_from": target_file.name}
 
-    return {"ok": True, "mode": "live", "message": f"File verificato per ripristino manuale: {target_file.name}"}
+    return {
+        "ok": True,
+        "mode": "live",
+        "restored": False,
+        "requires_manual_restore": True,
+        "message": f"Archivio verificato (SHA-256 OK), richiede ripristino manuale PostgreSQL: {target_file.name}",
+    }
 
 
 def add_quick_link(payload: dict[str, Any]) -> dict[str, Any]:

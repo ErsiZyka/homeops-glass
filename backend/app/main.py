@@ -171,7 +171,7 @@ def protected_openapi(_: None = Depends(_require_auth_if_live)) -> JSONResponse:
 
 @app.get("/api/docs", include_in_schema=False)
 def protected_docs(_: None = Depends(_require_auth_if_live)) -> HTMLResponse:
-    resp = get_swagger_ui_html(openapi_url="/api/openapi.json", title="HomeOps Glass API")
+    resp = get_swagger_ui_html(openapi_url="/api/openapi.json", title="OpsDeck API")
     # Swagger UI loads assets from jsDelivr and initializes via an inline <script>
     resp.headers["Content-Security-Policy"] = (
         "default-src 'self'; "

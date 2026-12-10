@@ -90,9 +90,9 @@ export function Layout({
       <header className="lg:hidden sticky top-2 mx-3 mt-2 z-30 glass-topbar rounded-2xl flex items-center justify-between px-4 py-2.5">
         <div className="flex items-center gap-2.5">
           <div className="w-7 h-7 rounded-full glass-inner flex items-center justify-center font-mono text-xs font-semibold">
-            HG
+            OD
           </div>
-          <span className="font-semibold text-sm tracking-tight">HomeOps Glass</span>
+          <span className="font-semibold text-sm tracking-tight">OpsDeck</span>
         </div>
         <div className="flex items-center gap-1.5">
           <button
@@ -141,7 +141,7 @@ export function Layout({
         />
       )}
 
-      {/* Floating Apple Glass Sidebar (permanent on lg+, slide-over drawer on mobile/tablet) */}
+      {/* Floating Sidebar (permanent on lg+, slide-over drawer on mobile/tablet) */}
       <aside
         className={`${
           mobileMenuOpen ? "fixed inset-y-3 left-3 w-72 flex z-40" : "hidden"
@@ -158,7 +158,7 @@ export function Layout({
                   boxShadow: "inset 0 1px 0 rgba(255,255,255,0.32)",
                 }}
               >
-                HG
+                OD
               </div>
               <div>
                 <div className="text-sm font-semibold tracking-tight leading-none">
@@ -277,7 +277,7 @@ export function Layout({
       <div className="flex-1 min-w-0 flex flex-col">
         <div className="lg:sticky lg:top-3.5 z-20 mx-3 sm:mx-4 lg:mx-5 mt-2 lg:mt-3.5 glass-topbar rounded-2xl px-4 lg:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="text-xs font-mono text-zinc-400">homeops</span>
+            <span className="text-xs font-mono text-zinc-400">opsdeck</span>
             <span className="text-zinc-500">/</span>
             <h1 className="text-sm font-semibold tracking-tight truncate">{currentTitle}</h1>
             <span

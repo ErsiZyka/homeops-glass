@@ -544,7 +544,7 @@ export function CoolifyProjectsPage({
                       <StatusPill status={p.status} />
                     </div>
                     <p className="text-xs text-zinc-400 leading-relaxed">
-                      {p.description || "Progetto gestito su HomeOps Glass"}
+                      {p.description || "Progetto gestito su OpsDeck"}
                     </p>
                     <div className="p-2.5 rounded-xl glass-inner font-mono text-xs text-zinc-300 truncate">
                       {p.path}

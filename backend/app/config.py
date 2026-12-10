@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     alert_telegram_chat_id: str = ""
 
     data_dir: str = str(PROJECT_ROOT / "data")
-    server_name: str = "HomeOps-Ubuntu"
+    server_name: str = "OpsDeck-Ubuntu"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     static_dir: str = ""
     cookie_secure: bool = False

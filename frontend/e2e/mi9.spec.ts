@@ -52,7 +52,7 @@ test.describe("MI9 Control E2E", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("navigates all 11 tabs cleanly, preserves Apple Liquid Glass, and fits responsive viewports", async ({
+  test("navigates all 11 tabs cleanly, preserves glass UI surfaces, and fits responsive viewports", async ({
     page,
   }) => {
     const pageErrors: string[] = [];

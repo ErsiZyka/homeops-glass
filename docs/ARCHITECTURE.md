@@ -3,7 +3,7 @@
 ## 1. Panoramica Architetturale
 MI9 Control è una piattaforma unificata composta da:
 - **Backend FastAPI (`backend/app/`)**: API REST, WebSocket (`/ws/telemetry`, `/ws/terminal`), scheduler `APScheduler`, client Docker SDK, client HTTP Coolify API v1, client Ollama, client SSH asincrono (`asyncssh`), motore Alert e persistenza ACID su SQLite (`WAL`).
-- **Frontend React SPA (`frontend/src/`)**: interfaccia Apple Liquid Glass costruita con React 18, TypeScript, Tailwind CSS v3, Recharts e `xterm.js`.
+- **Frontend React SPA (`frontend/src/`)**: interfaccia web dark traslucida costruita con React 18, TypeScript, Tailwind CSS v3, Recharts e `xterm.js`.
 - **Interfaccia Agenti AI**:
   - Endpoint autonomi `/api/agent/*` protetti da token revocabili con scope granulari (`X-MI9-Key`).
   - Server MCP dedicato (`mcp_server/mi9_mcp_server.py`, `mcp==2.3.0`, `MCPServer`).

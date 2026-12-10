@@ -87,7 +87,7 @@ async def test_ssh_profile(
     if not any(p["id"] == profile_id for p in profiles):
         raise HTTPException(status_code=404, detail="Profilo SSH non trovato")
     if is_demo_mode():
-        return {"ok": True, "mode": "demo", "output": "Linux homeops-server (Preview SSH OK)"}
+        return {"ok": True, "mode": "demo", "output": "Linux opsdeck-server (Preview SSH OK)"}
     try:
         rc, out, err = await ssh_service.exec_ssh_command("uname -srm", profile_id=profile_id, timeout=8.0)
     except Exception as exc:

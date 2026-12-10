@@ -330,7 +330,7 @@ export function StorageOpsPage({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold tracking-tight">
-                Snapshot & Ripristino Piattaforma HomeOps Glass
+                Snapshot & Ripristino Piattaforma OpsDeck
               </h2>
               <p className="text-xs text-zinc-400 font-mono mt-0.5">
                 v{platformInfo.version} · commit {platformInfo.git_commit} · DB {platformInfo.db_size_kb} KB

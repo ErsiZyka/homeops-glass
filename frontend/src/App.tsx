@@ -551,7 +551,7 @@ export function App() {
     return (
       <div className="min-h-screen flex items-center justify-center text-xs text-zinc-400">
         <AmbientBackdrop />
-        <span className="relative z-10">Inizializzazione HomeOps Glass...</span>
+        <span className="relative z-10">Inizializzazione OpsDeck...</span>
       </div>
     );
   }

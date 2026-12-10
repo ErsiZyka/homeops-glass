@@ -244,17 +244,99 @@ def test_partial_postgres_dump_fails_and_restore_reports_manual_requirement(
         assert res["history"][0]["artifact_path"] == ""
         assert not list((data_dir / "backups").glob("postgres_*.sql.gz"))
 
-        # Valid archive verification returns restored=False + requires_manual_restore=True
+        # Valid archive WITHOUT recorded SHA-256 in backup_runs must NOT claim SHA-256 was verified
         fake_dump = data_dir / "backups" / "postgres_valid.sql.gz"
         fake_dump.write_bytes(b"valid-archive-bytes")
         rest = backups_db.restore_backup("bkp-pg-test", str(fake_dump))
         assert rest["ok"] is True
         assert rest["restored"] is False
         assert rest["requires_manual_restore"] is True
-        assert "manuale" in rest["message"].lower()
+        assert rest["checksum_verified"] is False
+        assert "nessun checksum" in rest["message"].lower()
+        assert "sha-256 verificato" not in rest["message"].lower()
+
+        # Valid archive WITH recorded SHA-256 in backup_runs reports checksum_verified=True
+        digest = backups_db._sha256_file(fake_dump)
+        with db.connect() as conn:
+            conn.execute(
+                """INSERT INTO backup_runs (backup_id, timestamp, status, size_mb, duration_s, artifact_path, message, sha256)
+                   VALUES ('bkp-pg-test', '2026-12-10T00:00:00Z', 'success', 0.01, 0.1, ?, 'ok', ?)""",
+                (str(fake_dump), digest),
+            )
+        rest_ver = backups_db.restore_backup("bkp-pg-test", str(fake_dump))
+        assert rest_ver["checksum_verified"] is True
+        assert "sha-256 verificato" in rest_ver["message"].lower()
     finally:
         monkeypatch.setenv("DEMO_MODE", "true")
         get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_missing_entrypoint_and_data_conflict_abort_before_stopping_service(rev_env) -> None:
+    client, proj_dir, _ = rev_env
+    v1_tar = _make_tar_gz(
+        {
+            "app.py": b"import time\nprint('ACTIVE_V1', flush=True)\ntime.sleep(15)\n",
+            "data/config": b"key=1\n",
+        }
+    )
+    agent_deployer.upload_project_bundle("strict-pre", "v1.tar.gz", v1_tar, version="v1")
+    await agent_deployer.deploy_project(
+        "strict-pre",
+        {"name": "Strict Pre", "runtime": "script", "type": "python_script", "version": "v1", "entrypoint": "app.py"},
+    )
+    try:
+        alive1, _ = orchestrator.is_workload_alive("wl-strict-pre")
+        assert alive1 is True
+
+        # 1. Missing entrypoint (missing.py) must fail BEFORE stopping running v1 or touching current/
+        v2_missing = _make_tar_gz({"app.py": b"print('V2_NOT_DEPLOYED')\n"})
+        agent_deployer.upload_project_bundle("strict-pre", "v2.tar.gz", v2_missing, version="v2")
+        dep_404 = client.post(
+            "/api/agent/projects/strict-pre/deploy",
+            headers={"X-MI9-Key": "changeme-agent-key"},
+            json={
+                "name": "Strict Pre",
+                "runtime": "script",
+                "type": "python_script",
+                "version": "v2",
+                "entrypoint": "missing.py",
+            },
+        )
+        assert dep_404.status_code == 404
+        assert orchestrator.is_workload_alive("wl-strict-pre")[0] is True
+        assert "ACTIVE_V1" in (proj_dir / "strict-pre" / "current" / "app.py").read_text(encoding="utf-8")
+
+        # 2. File-vs-directory conflict (persistent file data/config vs incoming directory data/config/)
+        #    must fail BEFORE stopping running v1 or replacing current/
+        v3_conflict = _make_tar_gz(
+            {
+                "app.py": b"print('V3_CONFLICT')\n",
+                "data/config/nested.json": b"{}",
+            }
+        )
+        agent_deployer.upload_project_bundle("strict-pre", "v3.tar.gz", v3_conflict, version="v3")
+        dep_400 = client.post(
+            "/api/agent/projects/strict-pre/deploy",
+            headers={"X-MI9-Key": "changeme-agent-key"},
+            json={
+                "name": "Strict Pre",
+                "runtime": "script",
+                "type": "python_script",
+                "version": "v3",
+                "entrypoint": "app.py",
+            },
+        )
+        assert dep_400.status_code == 400
+        assert "Conflitto dati persistenti" in dep_400.json()["detail"]
+        assert orchestrator.is_workload_alive("wl-strict-pre")[0] is True
+        assert "ACTIVE_V1" in (proj_dir / "strict-pre" / "current" / "app.py").read_text(encoding="utf-8")
+        assert (proj_dir / "strict-pre" / "data" / "config").is_file()
+        assert not any(
+            d.name.startswith(".current_staging_") for d in (proj_dir / "strict-pre").iterdir()
+        )
+    finally:
+        orchestrator.stop_background_script("wl-strict-pre")
 
 
 def test_docs_csp_allows_swagger_while_api_stays_strict(rev_env) -> None:

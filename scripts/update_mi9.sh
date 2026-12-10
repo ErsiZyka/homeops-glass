@@ -37,8 +37,8 @@ print(f"  [OK] Snapshot salvato in {sys.argv[2]}")
 PY
 fi
 
-# Mantieni solo gli ultimi 10 snapshot pre_update_* (tollerando cartella vuota sotto set -euo pipefail)
-mapfile -t PRE_SNAPS < <(find "$REPO_DIR/data/backups" -maxdepth 1 -type f -name 'pre_update_*.db' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk '{print $2}')
+# Mantieni solo gli ultimi 10 snapshot pre_update_* (sicuro con cartella vuota e percorsi con spazi)
+mapfile -d '' -t PRE_SNAPS < <(find "$REPO_DIR/data/backups" -maxdepth 1 -type f -name 'pre_update_*.db' -printf '%T@\t%p\0' 2>/dev/null | sort -zrn | cut -z -f2-)
 if [ "${#PRE_SNAPS[@]}" -gt 10 ]; then
   rm -f -- "${PRE_SNAPS[@]:10}"
 fi

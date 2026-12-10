@@ -387,7 +387,8 @@ def restore_backup(job_id: str, artifact_path: str | None = None) -> dict[str, A
     if not target_file.is_relative_to(bdir) or not target_file.is_file():
         raise PermissionError("Percorso backup non valido o fuori dalla cartella protetta")
 
-    # Verify SHA-256 digest if recorded in DB
+    # Verify SHA-256 digest when recorded in DB
+    checksum_verified = False
     with db.connect() as conn:
         run_row = conn.execute(
             "SELECT sha256 FROM backup_runs WHERE backup_id = ? AND artifact_path = ? ORDER BY id DESC LIMIT 1",
@@ -397,6 +398,7 @@ def restore_backup(job_id: str, artifact_path: str | None = None) -> dict[str, A
             actual = _sha256_file(target_file)
             if actual != run_row["sha256"]:
                 raise PermissionError("Checksum SHA-256 del backup non corrispondente: ripristino bloccato")
+            checksum_verified = True
 
     strategy = job.get("strategy")
     if strategy == "sqlite_platform":
@@ -417,7 +419,7 @@ def restore_backup(job_id: str, artifact_path: str | None = None) -> dict[str, A
                 src.backup(dst)
         finally:
             src.close()
-        return {"ok": True, "mode": "live", "restored": True, "restored_from": target_file.name, "safety_copy": safety.name}
+        return {"ok": True, "mode": "live", "restored": True, "checksum_verified": checksum_verified, "restored_from": target_file.name, "safety_copy": safety.name}
 
     if strategy == "tar_dir":
         proj_dir = get_settings().resolved_projects_dir.resolve()
@@ -429,14 +431,20 @@ def restore_backup(job_id: str, artifact_path: str | None = None) -> dict[str, A
             dest_parent,
             required_prefix=f"{proj_dir.name}/",
         )
-        return {"ok": True, "mode": "live", "restored": True, "restored_from": target_file.name}
+        return {"ok": True, "mode": "live", "restored": True, "checksum_verified": checksum_verified, "restored_from": target_file.name}
 
+    chk_note = (
+        "SHA-256 verificato"
+        if checksum_verified
+        else "nessun checksum SHA-256 registrato in cronologia"
+    )
     return {
         "ok": True,
         "mode": "live",
         "restored": False,
         "requires_manual_restore": True,
-        "message": f"Archivio verificato (SHA-256 OK), richiede ripristino manuale PostgreSQL: {target_file.name}",
+        "checksum_verified": checksum_verified,
+        "message": f"Archivio verificato ({chk_note}), richiede ripristino manuale PostgreSQL: {target_file.name}",
     }
 
 

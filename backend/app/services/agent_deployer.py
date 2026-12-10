@@ -672,6 +672,20 @@ async def _deploy_project_locked(
         ep_resolved = (candidate_dir / entrypoint).resolve()
         if not ep_resolved.is_relative_to(candidate_dir) or (candidate_dir / entrypoint).is_symlink():
             raise PermissionError(f"Entrypoint fuori dal progetto o symlink: {entrypoint}")
+        if payload.get("entrypoint") and payload.get("runtime") != "coolify" and not (candidate_dir / entrypoint).is_file():
+            raise FileNotFoundError(f"Entrypoint non trovato nel bundle: {entrypoint}")
+
+    if runtime == "script":
+        if analysis["is_frontend_build"]:
+            pass
+        elif analysis["has_package_json"] and not analysis["has_requirements"] and entrypoint.endswith(".js"):
+            if not (candidate_dir / entrypoint).is_file():
+                raise FileNotFoundError(f"Entrypoint Node non trovato nel bundle: {entrypoint}")
+        elif analysis["has_requirements"] or analysis["has_pyproject"] or entrypoint.endswith(".py"):
+            if not entrypoint or not (candidate_dir / entrypoint).is_file():
+                raise FileNotFoundError(f"Entrypoint Python non trovato nel bundle: {entrypoint}")
+        else:
+            raise ValueError("Impossibile determinare entrypoint/build per runtime script")
 
     start_command = (payload.get("start_command") or "").strip()
     description = (payload.get("description") or "").strip()
@@ -704,46 +718,94 @@ async def _deploy_project_locked(
         if cand_compose is not None:
             _validate_compose_file(cand_compose, proj_root)
 
-    # All pre-deploy validations passed — now safely stop previous workload and swap release into current/
+    # Detect file-vs-directory conflicts inside persistent data/ BEFORE stopping active workload
     persistent_data = (proj_root / "data").resolve()
+
+    def _check_merge_conflicts(existing_dir: Path, incoming_dir: Path) -> None:
+        if not existing_dir.is_dir() or not incoming_dir.is_dir():
+            return
+        for item in incoming_dir.rglob("*"):
+            if item.is_symlink():
+                continue
+            rel = item.relative_to(incoming_dir)
+            for parent in rel.parents:
+                if parent == Path("."):
+                    continue
+                if (existing_dir / parent).is_file():
+                    raise ValueError(
+                        f"Conflitto dati persistenti su 'data/{parent.as_posix()}': file esistente incompatibile con directory nella nuova release"
+                    )
+            target = existing_dir / rel
+            if (item.is_dir() and target.is_file()) or (item.is_file() and target.is_dir()):
+                raise ValueError(
+                    f"Conflitto dati persistenti su 'data/{rel.as_posix()}': tipo file/directory incompatibile tra dati esistenti e nuova release"
+                )
+
     if release_dir.exists():
-        await asyncio.to_thread(orchestrator.stop_background_script, wl_id)
-        if current_dir.exists():
-            cur_data = current_dir / "data"
-            if cur_data.is_symlink():
-                cur_data.unlink()
-            elif cur_data.is_dir():
+        cur_data_cand = current_dir / "data"
+        rel_data_cand = release_dir / "data"
+        if cur_data_cand.is_dir() and not cur_data_cand.is_symlink() and persistent_data.is_dir():
+            _check_merge_conflicts(persistent_data, cur_data_cand)
+        if rel_data_cand.is_dir() and not rel_data_cand.is_symlink():
+            if persistent_data.is_dir():
+                _check_merge_conflicts(persistent_data, rel_data_cand)
+            if cur_data_cand.is_dir() and not cur_data_cand.is_symlink():
+                _check_merge_conflicts(cur_data_cand, rel_data_cand)
+
+    # All pre-deploy validations passed — stage release outside current/ before stopping active workload
+    if release_dir.exists():
+        staged_current = (proj_root / f".current_staging_{uuid.uuid4().hex[:8]}").resolve()
+        old_current_backup: Path | None = None
+        try:
+            shutil.copytree(release_dir, staged_current)
+            # Merge any non-symlink runtime writes from current/data into persistent_data
+            if current_dir.exists():
+                cur_data = current_dir / "data"
+                if cur_data.is_dir() and not cur_data.is_symlink():
+                    persistent_data.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(cur_data, persistent_data, dirs_exist_ok=True)
+
+            staged_data = staged_current / "data"
+            if persistent_data.exists() or staged_data.is_dir():
                 persistent_data.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(cur_data, persistent_data, dirs_exist_ok=True)
-            shutil.rmtree(current_dir)
-        shutil.copytree(release_dir, current_dir)
+                if staged_data.is_symlink():
+                    staged_data.unlink()
+                elif staged_data.is_dir():
+                    for item in staged_data.rglob("*"):
+                        if item.is_symlink():
+                            continue
+                        rel_sub = item.relative_to(staged_data)
+                        dst_item = persistent_data / rel_sub
+                        if item.is_dir():
+                            dst_item.mkdir(parents=True, exist_ok=True)
+                        elif item.is_file() and not dst_item.exists():
+                            dst_item.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(item, dst_item)
+                    shutil.rmtree(staged_data)
+                try:
+                    staged_data.symlink_to(persistent_data, target_is_directory=True)
+                except OSError:
+                    shutil.copytree(persistent_data, staged_data, dirs_exist_ok=True)
 
-        rel_data = current_dir / "data"
-        if persistent_data.exists() or rel_data.is_dir():
-            persistent_data.mkdir(parents=True, exist_ok=True)
-            if rel_data.is_symlink():
-                rel_data.unlink()
-            elif rel_data.is_dir():
-                # Seed only missing files from release data/ without overwriting existing persistent state
-                for item in rel_data.rglob("*"):
-                    if item.is_symlink():
-                        continue
-                    rel_sub = item.relative_to(rel_data)
-                    dst_item = persistent_data / rel_sub
-                    if item.is_dir():
-                        dst_item.mkdir(parents=True, exist_ok=True)
-                    elif item.is_file() and not dst_item.exists():
-                        dst_item.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(item, dst_item)
-                shutil.rmtree(rel_data)
-            try:
-                rel_data.symlink_to(persistent_data, target_is_directory=True)
-            except OSError:
-                shutil.copytree(persistent_data, rel_data, dirs_exist_ok=True)
+            root_env = proj_root / ".env"
+            if root_env.exists():
+                shutil.copy2(root_env, staged_current / ".env")
 
-        root_env = proj_root / ".env"
-        if root_env.exists():
-            shutil.copy2(root_env, current_dir / ".env")
+            await asyncio.to_thread(orchestrator.stop_background_script, wl_id)
+            if current_dir.exists():
+                cur_data_old = current_dir / "data"
+                if cur_data_old.is_symlink():
+                    cur_data_old.unlink()
+                old_current_backup = (proj_root / f".current_old_{uuid.uuid4().hex[:8]}").resolve()
+                current_dir.rename(old_current_backup)
+            staged_current.rename(current_dir)
+            if old_current_backup is not None and old_current_backup.exists():
+                shutil.rmtree(old_current_backup, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(staged_current, ignore_errors=True)
+            if old_current_backup is not None and old_current_backup.exists() and not current_dir.exists():
+                old_current_backup.rename(current_dir)
+            raise
     elif not current_dir.exists():
         current_dir.mkdir(parents=True, exist_ok=True)
 

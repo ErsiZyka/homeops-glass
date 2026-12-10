@@ -2,6 +2,8 @@
 
 A centralized self-hosted control panel for managing any **24/7 home server, Mini PC, or Linux/Ubuntu VPS** from a single secure interface, with native integration for external AI coding agents via **MCP**, **CLI**, and **REST API**.
 
+![OpsDeck Overview Dashboard](docs/screenshots/overview.png)
+
 > You can customize the displayed node name in `.env` via `SERVER_NAME` (internal CLI/MCP compatibility prefixes `mi9_*` and `mi9ctl` are kept intact for backwards compatibility).
 
 ## Overview
@@ -23,6 +25,16 @@ A centralized self-hosted control panel for managing any **24/7 home server, Min
 - **Local AI (Ollama)**: monitor memory headroom, unload models from RAM, and run quick prompt checks.
 - **Databases, Backup CRUD, Snapshots & Alerts**: create, run, delete, and restore PostgreSQL, SQLite, and project tarball backups with `APScheduler` cron jobs and SHA-256 checksums, platform snapshots, automatic resource/crash alerts, and optional Telegram notifications.
 - **Multi-Layer Security**: `scrypt` password hashing, `HttpOnly` session cookies, CSRF and `Origin` validation, JWT revocation on logout, single-use **Step-Up** authorization for destructive operations, scoped revocable agent tokens with per-slug ACLs, and a persistent **Audit Log**.
+
+## Screenshots
+
+| Coolify & Managed Projects | Multi-Tab SSH Terminal |
+| --- | --- |
+| ![Coolify and Managed Projects](docs/screenshots/coolify-projects.png) | ![Multi-Tab SSH Terminal](docs/screenshots/terminal.png) |
+
+| Security & AI Agent Hub (MCP) | Databases, Backups & Snapshots |
+| --- | --- |
+| ![Security and AI Agent Hub](docs/screenshots/security-agents.png) | ![Databases, Backups and Snapshots](docs/screenshots/backups.png) |
 
 ## How It Works
 1. **Deploy once on Ubuntu**: run `install_ubuntu.sh`; the installer detects any existing Docker/Coolify setup without disturbing it, generates unique secrets, and starts the control panel on a free port (default `8088`).
